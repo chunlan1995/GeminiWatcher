@@ -1,0 +1,39 @@
+{
+  "manifest_version": 3,
+  "name": "GeminiWatcher - Anti-Sleep & Autonomous Session Driver",
+  "version": "1.0.0",
+  "description": "防止 Gemini 标签页休眠、网络抖动退避、失活自愈刷新、多步队列持续推进与全维度实时 HUD 状态感知插件。",
+  "permissions": [
+    "storage",
+    "tabs",
+    "alarms",
+    "notifications",
+    "sidePanel"
+  ],
+  "host_permissions": [
+    "https://gemini.google.com/*"
+  ],
+  "background": {
+    "service_worker": "src/background.js"
+  },
+  "action": {
+    "default_popup": "src/popup.html",
+    "default_title": "GeminiWatcher 控制台"
+  },
+  "side_panel": {
+    "default_path": "src/popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["src/injected.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["src/content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
