@@ -43,6 +43,7 @@
     silenceDeadlineAt: 0,
     lastModelSignature: "",
     lastSentPrompt: "",
+    awaitingReplyForTurn: false,
     isSendingLock: false,
 
     // 连接与保活遥测
@@ -67,6 +68,7 @@
 
     // 上下文遥测
     convId: "",
+    lastObservedConvId: "",
     userTurns: 0,
     modelTurns: 0,
     totalChars: 0,
@@ -100,9 +102,7 @@
     for (const child of children.flat()) {
       if (child === null || child === undefined || child === false) continue;
       node.appendChild(
-        typeof child === "node" || child instanceof Node
-          ? child
-          : document.createTextNode(String(child))
+        child instanceof Node ? child : document.createTextNode(String(child))
       );
     }
     return node;
@@ -214,7 +214,6 @@
     runtime.audioLockRunning = false;
   }
 
-  // 用户在页面上任意点击时自动解锁 AudioContext
   document.addEventListener(
     "click",
     () => {
@@ -337,7 +336,18 @@
   }
 
   function scanConversationContext() {
-    runtime.convId = extractConversationId();
+    const currentId = extractConversationId();
+    if (
+      runtime.lastObservedConvId &&
+      currentId &&
+      runtime.lastObservedConvId !== currentId
+    ) {
+      addLog("info", `检测到会话路由切换 (${currentId.slice(0, 8)})`);
+      runtime.awaitingReplyForTurn = false;
+    }
+    runtime.convId = currentId;
+    if (currentId) runtime.lastObservedConvId = currentId;
+
     const users = queryUserElements();
     const models = queryModelElements();
 
@@ -349,7 +359,6 @@
     for (const m of models) chars += (m.innerText || "").length;
 
     runtime.totalChars = chars;
-    // 中英混合经验估算：约 1.6 字符 ≈ 1 Token
     runtime.estTokens = Math.round(chars / 1.6);
 
     if (users.length) {
@@ -369,7 +378,8 @@
         const elapsedSec = Math.max(0.5, (Date.now() - runtime.upstreamStartAt) / 1000);
         const deltaChars = Math.max(0, mTxt.length - runtime.streamStartChars);
         runtime.streamCharsPerSec = Math.round(deltaChars / elapsedSec);
-      } else if (mTxt.length !== prevLen) {
+      }
+      if (mTxt.length !== prevLen) {
         runtime.lastActivityAt = Date.now();
       }
       return mTxt;
@@ -450,7 +460,6 @@
       setPhase("SENDING", "正在写入指令并触发发送...");
       editor.focus();
 
-      // 选中并清空输入框原有残留内容（完全规避 innerHTML TrustedHTML 限制）
       const sel = window.getSelection();
       const range = document.createRange();
       range.selectNodeContents(editor);
@@ -502,6 +511,7 @@
       }
 
       runtime.lastSentPrompt = promptText;
+      runtime.awaitingReplyForTurn = true;
       runtime.lastActivityAt = Date.now();
       runtime.streamStartChars = 0;
       setPhase("WAITING_UPSTREAM", "指令已发出，等待上游首包响应...");
@@ -531,7 +541,12 @@
       if (idx >= steps.length) {
         return { done: true, reason: `任务队列已全部执行完毕 (共 ${steps.length} 步)` };
       }
-      return { done: false, prompt: steps[idx], advanceQueueIndex: idx + 1, stepLabel: `${idx + 1}/${steps.length}` };
+      return {
+        done: false,
+        prompt: steps[idx],
+        advanceQueueIndex: idx + 1,
+        stepLabel: `${idx + 1}/${steps.length}`
+      };
     }
     return {
       done: false,
@@ -563,7 +578,11 @@
     clearTimeout(silenceTimer);
     runtime.silenceDeadlineAt = Date.now() + delay;
 
-    if (runtime.phase !== "STREAMING" && !isStopButtonVisible()) {
+    if (
+      runtime.phase !== "STREAMING" &&
+      runtime.phase !== "WAITING_UPSTREAM" &&
+      !isStopButtonVisible()
+    ) {
       setPhase("SILENCE_WAIT", `流静默确认中 (${(delay / 1000).toFixed(1)}s)...`);
     }
 
@@ -604,18 +623,27 @@
     }
 
     if (!latestModelText || runtime.modelTurns === 0) {
-      setPhase("IDLE", "等待首轮对话开启...");
+      if (runtime.awaitingReplyForTurn) {
+        setPhase("WAITING_UPSTREAM", "等待首轮上游响应...");
+      } else {
+        setPhase("IDLE", "等待首轮对话开启...");
+      }
       return;
     }
 
     const sig = hashSignature(runtime.modelTurns, latestModelText);
     if (sig === runtime.lastModelSignature) {
-      setPhase("IDLE", "本轮已处理，等待新变化");
+      if (runtime.awaitingReplyForTurn) {
+        setPhase("WAITING_UPSTREAM", "已发送指令，等待上游响应流启动...");
+      } else {
+        setPhase("IDLE", "本轮已处理，等待新变化");
+      }
       return;
     }
 
-    // 确认模型完成了一轮全新回答：清零连续错误/刷新计数
+    // 确认模型完成了一轮全新回答：解除等待标记并清零连续错误/刷新计数
     runtime.lastModelSignature = sig;
+    runtime.awaitingReplyForTurn = false;
     runtime.localRetryCount = 0;
     runtime.reloadCount = 0;
 
@@ -675,7 +703,6 @@
   async function handleDetectedError(reason, retryBtn = null) {
     addLog("error", reason);
 
-    // 先检查是不是因为断网引起的报错：断网时绝不盲目重试，进入网络退避等待
     const conn = await checkBackendConnectivity();
     if (!conn.online) {
       setPhase("NET_JITTER", "检测到网络断开，退避等待网络恢复...");
@@ -690,8 +717,9 @@
       const btn = retryBtn || findRetryButton();
       if (btn) {
         addLog("warn", `点击页面原地重试按钮 (${runtime.localRetryCount}/${maxLocalRetries})`);
-        btn.click();
+        runtime.awaitingReplyForTurn = true;
         runtime.lastActivityAt = Date.now();
+        btn.click();
         return;
       }
       if (runtime.lastSentPrompt) {
@@ -701,7 +729,6 @@
       }
     }
 
-    // 原地重试耗尽 -> 请求 Background 安全自愈刷新
     await triggerSafeReload(reason);
   }
 
@@ -776,10 +803,8 @@
     const record = (tabKey && stored[tabKey]) || (convKey && stored[convKey]);
     if (!record) return;
 
-    // 消费掉恢复记录，避免后续普通手动刷新误触发
     await chrome.storage.local.remove(keysToFetch);
 
-    // 仅恢复 10 分钟以内的自愈刷新快照
     if (Date.now() - (record.timestamp || 0) > 10 * 60 * 1000) return;
 
     runtime.reloadCount = Number(record.reloadCount) || 1;
@@ -791,12 +816,10 @@
 
     setPhase("RECOVERING", "等待 Gemini 历史对话 DOM 水合加载...");
 
-    // 等待历史消息与输入框渲染稳定（最多等 18 秒）
     for (let i = 0; i < 18; i++) {
       await new Promise((r) => setTimeout(r, 1000));
       scanConversationContext();
       if (findEditor() && (runtime.userTurns > 0 || runtime.modelTurns > 0)) {
-        // 再等 2 秒确认渲染完全静止
         await new Promise((r) => setTimeout(r, 2000));
         break;
       }
@@ -805,16 +828,16 @@
     const latestModelText = scanConversationContext();
     runtime.lastActivityAt = Date.now();
 
-    // 情况 A: 最后一条是用户提问但模型没有生成回答，或上一条消息没落盘成功
     const needResendLast =
-      (runtime.userTurns > runtime.modelTurns) ||
+      runtime.userTurns > runtime.modelTurns ||
       (record.preReloadUserCount > runtime.userTurns && runtime.lastSentPrompt);
 
     if (needResendLast) {
       const retryBtn = findRetryButton();
       if (retryBtn) {
         addLog("ok", "恢复完成：检测到未完成提问，触发重新生成");
-        setPhase("SENDING", "触发刷新后重试按钮...");
+        runtime.awaitingReplyForTurn = true;
+        setPhase("WAITING_UPSTREAM", "已触发刷新后重试按钮，等待响应...");
         retryBtn.click();
         return;
       }
@@ -825,7 +848,6 @@
       }
     }
 
-    // 情况 B: 刷新后发现最后一条模型回复其实已经完整落盘 -> 直接衔接推进下一轮！
     if (latestModelText) {
       addLog("ok", "恢复完成：模型上一轮回复已就绪，即将衔接下一轮推进");
       scheduleTurnEvaluation(2200);
@@ -907,6 +929,7 @@
 
       case "UPSTREAM_ABORT":
         runtime.upstreamState = "IDLE";
+        runtime.awaitingReplyForTurn = false;
         addLog("warn", "上游生成流已被中止 (Abort)");
         renderHud();
         break;
@@ -933,8 +956,12 @@
       addLog("ok", `Gemini 连通性恢复 (RTT ${probe.rttMs}ms)`);
       runtime.lastActivityAt = Date.now();
       if (config.enabled) {
-        setPhase("IDLE", "网络已恢复，重新评估当前轮次...");
-        scheduleTurnEvaluation(2000);
+        if (runtime.awaitingReplyForTurn) {
+          await handleDetectedError("网络恢复后续接未完成提问");
+        } else {
+          setPhase("IDLE", "网络已恢复，重新评估当前轮次...");
+          scheduleTurnEvaluation(2000);
+        }
       }
     }
     renderHud();
@@ -1206,7 +1233,6 @@
     shadow.appendChild(panel);
     document.documentElement.appendChild(host);
 
-    // 支持拖拽移动位置
     enableDrag(host, header);
 
     hudRefs = {
@@ -1308,7 +1334,6 @@
     hudRefs.phaseBadge.style.background = color;
     hudRefs.detailText.textContent = runtime.phaseDetail;
 
-    // 进度条：静默倒计时 或 失活看门狗占比
     if (runtime.silenceDeadlineAt > Date.now()) {
       const total = Math.max(1500, Number(config.silenceMs) || 3500);
       const remain = Math.max(0, runtime.silenceDeadlineAt - Date.now());
@@ -1328,7 +1353,6 @@
     hudRefs.toggleBtn.textContent = config.enabled ? "暂停自动推进" : "启动自动推进";
     hudRefs.toggleBtn.className = config.enabled ? "btn warn" : "btn primary";
 
-    // 1. 连接与保活
     const netOk = runtime.browserOnline && runtime.probeOnline;
     const rttStr = runtime.probeRttMs ? ` · ${runtime.probeRttMs}ms` : "";
     hudRefs.connMetric.textContent = netOk ? `在线${rttStr}` : "网络异常/离线";
@@ -1340,7 +1364,6 @@
     ].join(" ");
     hudRefs.connSub.textContent = locks;
 
-    // 2. 上游流通道
     const upCode = runtime.upstreamHttpStatus ? ` (${runtime.upstreamHttpStatus})` : "";
     hudRefs.upstreamMetric.textContent = `${runtime.upstreamState}${upCode}`;
     hudRefs.upstreamMetric.style.color =
@@ -1353,7 +1376,6 @@
     const ttfb = runtime.upstreamTtfbMs ? `${runtime.upstreamTtfbMs}ms` : "--";
     hudRefs.upstreamSub.textContent = `${kb} KB · TTFB ${ttfb}`;
 
-    // 3. 上下文规模
     hudRefs.ctxMetric.textContent = `U:${runtime.userTurns} / M:${runtime.modelTurns} 轮`;
     const kChars =
       runtime.totalChars >= 1000
@@ -1366,7 +1388,6 @@
     hudRefs.ctxSub.textContent = `${kChars} 字 ≈ ${kTok} Tok`;
     hudRefs.ctxSub.style.color = runtime.estTokens > 120000 ? "#fbbf24" : "#94a3b8";
 
-    // 4. 推进进度
     if (config.mode === "queue") {
       const steps = parseQueueSteps(config.queueText);
       hudRefs.progMetric.textContent = `队列 ${Math.min(config.queueIndex, steps.length)}/${steps.length}`;
@@ -1378,7 +1399,6 @@
       : "⚠️新对话(未落盘URL)";
     hudRefs.progSub.style.color = runtime.convId ? "#94a3b8" : "#fbbf24";
 
-    // 5. 上游最新回复预览
     const speedInfo =
       runtime.upstreamState === "STREAMING" && runtime.streamCharsPerSec > 0
         ? ` · ${runtime.streamCharsPerSec} 字/s`
@@ -1415,7 +1435,6 @@
     });
   }
 
-  // 每秒高频 UI 刷新 + 4 秒心跳 + 失活超时裁决
   let tickCounter = 0;
   function startLifecycleTicker() {
     setInterval(async () => {
@@ -1429,7 +1448,6 @@
         await checkBackendConnectivity();
       }
 
-      // 失活自愈裁决：处于启用状态，且正在等待上游或流式卡死超过 stalledSec
       if (
         config.enabled &&
         runtime.phase !== "NET_JITTER" &&
@@ -1439,7 +1457,6 @@
         const idleSec = (Date.now() - runtime.lastActivityAt) / 1000;
         const stallLimit = Math.max(20, Number(config.stalledSec) || 75);
 
-        // 检查突发的页面报错横幅
         const bannerErr = detectPageErrorBanner();
         if (bannerErr && runtime.phase !== "SENDING") {
           await handleDetectedError(`检测到报错提示: ${bannerErr}`);
@@ -1447,6 +1464,7 @@
         }
 
         const isWaitingTurn =
+          runtime.awaitingReplyForTurn ||
           runtime.phase === "WAITING_UPSTREAM" ||
           runtime.phase === "STREAMING" ||
           runtime.userTurns > runtime.modelTurns ||
@@ -1503,6 +1521,7 @@
           scheduleTurnEvaluation(1500);
         } else {
           clearSilenceTimer();
+          runtime.awaitingReplyForTurn = false;
           stopSilentAudioKeepAlive();
           addLog("warn", "已暂停自动推进");
           setPhase("PAUSED", "自动推进已暂停");
@@ -1532,6 +1551,7 @@
         runtime.replyCount = 0;
         runtime.reloadCount = 0;
         runtime.localRetryCount = 0;
+        runtime.awaitingReplyForTurn = false;
         runtime.lastModelSignature = "";
         addLog("info", "已重置轮次与刷新计数器");
         renderHud();
