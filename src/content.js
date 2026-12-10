@@ -1,5 +1,5 @@
 /**
- * GeminiWatcher v1.2.2 Content Engine & Shadow-DOM Telemetry HUD
+ * GeminiWatcher v1.2.3 Content Engine & Shadow-DOM Telemetry HUD
  *
  * 核心能力：
  * 1. 工具调用弹窗优先级自动审批 + 高危操作黑名单熔断拦截 (High-Risk Blacklist Guard)：
@@ -7,7 +7,8 @@
  *    - 在点击前提取授权弹窗/卡片上下文描述（工具名、参数、路径），一旦命中 delete_file、删除、覆盖、rm -rf、D:\BlueMS 等黑名单特征，
  *      立即中止自动点击、切换为高危拦截挂起态、冻结超时刷新看门狗并推送最高优先级桌面告警！
  * 2. 单会话锁定隔离 (Per-Tab / convId Binding) + 四重防休眠 (Anti-Sleep)
- * 3. 工具/思考态长超时保护 (THINKING) + 分作用域/豁免词分支路由 + 截图人工核验检查点 (WAIT_REVIEW) + M0 铁律周期锚点与高水位归档
+ * 3. 上下文压缩防误刷新保护 (COMPACTING) + 无限等待/会话死锁熔断 (DEADLOCKED) 与一键续接单
+ * 4. 工具/思考态长超时保护 (THINKING) + 分作用域/豁免词分支路由 + 截图人工核验检查点 (WAIT_REVIEW) + M0 铁律周期锚点与高水位归档
  */
 (() => {
   if (window.__GEMINI_WATCHER_CONTENT_ACTIVE__) return;
@@ -22,17 +23,19 @@
     checkApprovalBlacklist,
     parseCommaTerms,
     renderTemplateVars,
-    evaluateScopedBranchRules
+    evaluateScopedBranchRules,
+    detectCompactionText,
+    isErrorBannerText
   } = globalThis.GW_SHARED;
 
   let config = { ...DEFAULT_CONFIG };
 
   const runtime = {
     tabId: null,
-    // PAUSED | OBSERVE_ONLY | IDLE | STREAMING | THINKING | SILENCE_WAIT | SENDING | WAITING_UPSTREAM | WAIT_APPROVAL | WAIT_REVIEW | NET_JITTER | RECOVERING | COMPLETED
+    // PAUSED | OBSERVE_ONLY | IDLE | STREAMING | THINKING | COMPACTING | SILENCE_WAIT | SENDING | WAITING_UPSTREAM | WAIT_APPROVAL | WAIT_REVIEW | NET_JITTER | RECOVERING | DEADLOCKED | COMPLETED
     phase: "PAUSED",
     phaseDetail: "待命观察中",
-    execSubstate: "NONE", // NONE | TOOL_OR_THINKING | APPROVAL | APPROVAL_BLOCKED
+    execSubstate: "NONE", // NONE | TOOL_OR_THINKING | COMPACTING | APPROVAL | APPROVAL_BLOCKED
     pendingApprovalLabel: "",
     approvalCount: 0,
     blockedApprovalCount: 0,
@@ -47,6 +50,15 @@
     mainStepSentCount: 0,
     reloadCount: 0,
     localRetryCount: 0,
+    deadlockStrikes: 0,
+    deadlockReason: "",
+    lastStallProgressFp: "",
+    compactingDetectedLabel: "",
+    compactingSinceAt: 0,
+    compactionGraceUntil: 0,
+    isHandlingErrorLock: false,
+    lastErrorHandledAt: 0,
+    lastReloadRequestedAt: 0,
     branchHitCount: 0,
     consecutiveBranchHits: 0,
     lastMatchedRuleName: "",
@@ -292,14 +304,9 @@
     return (btn.getAttribute("aria-label") || "").trim();
   }
 
-  /**
-   * 提取授权按钮所属弹窗或内嵌工具卡片的完整上下文文本（含工具名、函数参数、文件路径与操作说明），
-   * 同时严格控制向上回溯边界，绝不误把整页历史聊天记录吸进来导致误报。
-   */
   function extractApprovalCardContext(btn) {
     if (!btn) return "";
 
-    // 1. 优先匹配显式 Dialog / CDK 浮层面板 / 工具确认卡片容器
     const explicitSelectors = [
       "mat-dialog-container",
       "[role='alertdialog']",
@@ -324,7 +331,6 @@
       }
     }
 
-    // 2. 内联工具授权卡片：从按钮逐层向上回溯（最多 7 层），找到包含工具描述文本且未越界到整条消息流的卡片节点
     let cur = btn.parentElement;
     let bestText = "";
     for (let depth = 0; depth < 7 && cur; depth++) {
@@ -339,7 +345,6 @@
         .trim();
 
       if (raw.length > 3200) {
-        // 已超出单个工具确认卡片范围，停止继续向上扩大
         if (!bestText) bestText = raw.slice(-1600);
         break;
       }
@@ -348,7 +353,6 @@
         bestText = raw;
       }
 
-      // 若到达单条 model-response 顶层，不再继续往上跨轮次
       if (tag === "model-response") break;
       cur = cur.parentElement;
     }
@@ -449,15 +453,9 @@
     }
   }
 
-  /**
-   * 执行自动审批检查：
-   * 1. 先检查弹窗卡片上下文是否命中「高危操作黑名单」——若命中，严禁自动点击，立即切换为拦截告警态并发送高优桌面通知；
-   * 2. 未命中黑名单且当前允许自动审批时，按「始终允许 > 允许 > 允许一次」优先级点击放行。
-   */
   function tryPerformFastAutoApproval() {
     const found = findBestApprovalCandidate();
     if (!found || !found.best) {
-      // 当弹窗消失（用户已手动处理完毕）时，自动清除黑名单拦截残留标记
       if (runtime.blockedApprovalKeyword) {
         runtime.blockedApprovalKeyword = "";
         runtime.blockedApprovalSnippet = "";
@@ -467,7 +465,6 @@
 
     const { best, allLabels, cardContext } = found;
 
-    // 1. 高危操作黑名单安全熔断检查 (Blacklist Guard)
     if (config.autoApproveBlacklistEnabled && config.autoApproveBlacklist) {
       const blCheck = checkApprovalBlacklist(
         cardContext,
@@ -478,7 +475,7 @@
         runtime.pendingApprovalLabel = best.label;
         runtime.blockedApprovalKeyword = blCheck.matched;
         runtime.blockedApprovalSnippet = blCheck.snippet;
-        runtime.lastActivityAt = Date.now(); // 冻结超时看门狗，防止等待人工审查期间误刷新
+        runtime.lastActivityAt = Date.now();
 
         const blockSig = `${runtime.userTurns}:${blCheck.matched}:${cardContext.slice(0, 90)}`;
         if (runtime.lastBlockedNotifiedSig !== blockSig) {
@@ -495,7 +492,6 @@
             `🛑 高危拦截 (${blCheck.matched}) · 请人工确认工具弹窗！`
           );
 
-          // 强制推送最高优先级系统桌面告警通知
           chrome.runtime.sendMessage({
             type: "NOTIFY_EVENT",
             priority: 2,
@@ -515,11 +511,9 @@
       }
     }
 
-    // 未命中黑名单：清除可能遗留的拦截文案
     runtime.blockedApprovalKeyword = "";
     runtime.blockedApprovalSnippet = "";
 
-    // 2. 若未开启自动审批，进入常规待人工授权保护态
     if (!shouldAutoApproveHere()) {
       runtime.execSubstate = "APPROVAL";
       runtime.pendingApprovalLabel = best.label;
@@ -534,7 +528,6 @@
 
     if (Date.now() - runtime.lastAutoApproveAt < 650) return false;
 
-    // 3. 安全校验通过 -> 按最高分优先级执行点击
     const clicked = triggerRobustButtonClick(best.button);
     if (clicked) {
       runtime.lastAutoApproveAt = Date.now();
@@ -704,18 +697,91 @@
     );
   }
 
-  function isStopButtonVisible() {
+  function findStopButton() {
     const candidates = document.querySelectorAll(
-      'button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop, .stop-icon'
+      'button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop'
     );
     for (const el of candidates) {
-      if (el && isButtonActuallyVisible(el)) return true;
+      if (el && isButtonActuallyVisible(el)) return el;
     }
     const matStop = document.querySelector(
       'button mat-icon[data-mat-icon-name="stop"]'
     );
-    if (matStop && matStop.offsetParent !== null) return true;
+    if (matStop && matStop.offsetParent !== null) {
+      const parentBtn = matStop.closest && matStop.closest("button");
+      if (parentBtn && isButtonActuallyVisible(parentBtn)) return parentBtn;
+    }
+    return null;
+  }
+
+  function isStopButtonVisible() {
+    if (findStopButton()) return true;
+    const stopIcon = document.querySelector(".stop-icon");
+    if (stopIcon && stopIcon.offsetParent !== null) return true;
     return false;
+  }
+
+  function tryClickStopButton() {
+    const stopBtn = findStopButton();
+    if (!stopBtn) return false;
+    try {
+      stopBtn.click();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function computeProgressFingerprint() {
+    return `${runtime.modelTurns}:${runtime.latestModelChars}:${runtime.lastModelSignature || ""}`;
+  }
+
+  function detectCompactionState() {
+    const selectors = [
+      "mat-snack-bar-container",
+      "simple-snack-bar",
+      "[role='status']",
+      "[aria-live='polite']",
+      "[aria-live='assertive']",
+      "[data-test-id*='compact' i]",
+      "[class*='compact' i]",
+      "[class*='summariz' i]",
+      "model-thoughts",
+      "thought-view",
+      ".thought-container"
+    ];
+
+    for (const sel of selectors) {
+      const nodes = document.querySelectorAll(sel);
+      for (const node of nodes) {
+        if (!node || node.offsetParent === null) continue;
+        if (
+          node.closest &&
+          node.closest("#gemini-watcher-hud-host, user-query, pre, code")
+        ) {
+          continue;
+        }
+        const txt = (node.innerText || node.textContent || "").trim();
+        const hit = detectCompactionText(txt);
+        if (hit) {
+          return { active: true, label: hit };
+        }
+      }
+    }
+
+    const models = queryModelElements();
+    if (models.length) {
+      const lastModel = models[models.length - 1];
+      const txt = (lastModel.innerText || lastModel.textContent || "").trim();
+      if (txt.length > 0 && txt.length < 260) {
+        const hit = detectCompactionText(txt);
+        if (hit) {
+          return { active: true, label: hit };
+        }
+      }
+    }
+
+    return { active: false, label: "" };
   }
 
   function detectExecutionSubstate() {
@@ -744,6 +810,18 @@
         allLabels: approvalFound.allLabels
       };
     }
+
+    const compaction = detectCompactionState();
+    if (compaction.active) {
+      runtime.compactingDetectedLabel = compaction.label;
+      return {
+        mode: "COMPACTING",
+        button: null,
+        label: compaction.label || "正在压缩上下文",
+        allLabels: []
+      };
+    }
+    runtime.compactingDetectedLabel = "";
 
     const models = queryModelElements();
     const lastModel = models.length ? models[models.length - 1] : document.body;
@@ -797,7 +875,6 @@
     }
     const lastEl = models[models.length - 1];
     const cloneFull = lastEl.cloneNode(true);
-
     cloneFull
       .querySelectorAll(
         "model-thoughts, thought-view, [data-test-id*='thought' i], .thought-container"
@@ -887,30 +964,22 @@
   }
 
   function detectPageErrorBanner() {
-    const snack = document.querySelector(
+    const snacks = document.querySelectorAll(
       "mat-snack-bar-container, simple-snack-bar, .error-banner"
     );
-    if (snack && snack.offsetParent !== null) {
+    for (const snack of snacks) {
+      if (!snack || snack.offsetParent === null) continue;
+      if (snack.closest && snack.closest("#gemini-watcher-hud-host")) continue;
       const txt = (snack.innerText || "").trim();
-      if (
-        /something went wrong|error|failed|出了点问题|發生錯誤|无法|網路|网络|try again|重试/i.test(
-          txt
-        )
-      ) {
+      if (isErrorBannerText(txt)) {
         return txt.slice(0, 80);
       }
     }
     const models = queryModelElements();
     if (models.length) {
       const lastTxt = (models[models.length - 1].innerText || "").trim();
-      if (
-        lastTxt.length > 0 &&
-        lastTxt.length < 140 &&
-        /something went wrong|出了点问题|發生錯誤|请求失败|无法生成回复/i.test(
-          lastTxt
-        )
-      ) {
-        return lastTxt;
+      if (lastTxt.length > 0 && lastTxt.length < 200 && isErrorBannerText(lastTxt)) {
+        return lastTxt.slice(0, 80);
       }
     }
     return "";
@@ -1008,6 +1077,10 @@
       mainStepSentCount: runtime.mainStepSentCount,
       maxReplies: config.maxReplies,
       reloadCount: runtime.reloadCount,
+      deadlockStrikes: runtime.deadlockStrikes,
+      deadlockReason: runtime.deadlockReason,
+      progressFp: computeProgressFingerprint(),
+      compactingDetectedLabel: runtime.compactingDetectedLabel,
       branchingEnabled: Boolean(config.branchingEnabled),
       activeBranchRules: activeRules,
       branchHitCount: runtime.branchHitCount,
@@ -1293,7 +1366,8 @@
       runtime.phase === "RECOVERING" ||
       runtime.phase === "NET_JITTER" ||
       runtime.phase === "WAIT_REVIEW" ||
-      runtime.phase === "WAIT_APPROVAL"
+      runtime.phase === "WAIT_APPROVAL" ||
+      runtime.phase === "DEADLOCKED"
     ) {
       return;
     }
@@ -1309,6 +1383,7 @@
       runtime.phase !== "STREAMING" &&
       runtime.phase !== "THINKING" &&
       runtime.phase !== "WAITING_UPSTREAM" &&
+      runtime.phase !== "COMPACTING" &&
       !isStopButtonVisible()
     ) {
       setPhase("SILENCE_WAIT", `流静默确认中 (${(delay / 1000).toFixed(1)}s)...`);
@@ -1320,7 +1395,6 @@
   async function evaluateTurnAndAdvance() {
     runtime.silenceDeadlineAt = 0;
 
-    // 优先处理工具授权弹窗（含高危黑名单拦截）
     if (tryPerformFastAutoApproval()) {
       return;
     }
@@ -1333,7 +1407,7 @@
       return;
     }
 
-    if (runtime.phase === "WAIT_REVIEW") return;
+    if (runtime.phase === "WAIT_REVIEW" || runtime.phase === "DEADLOCKED") return;
 
     if (!navigator.onLine || !runtime.probeOnline) {
       setPhase("NET_JITTER", "网络离线或抖动中，暂停推进等待恢复...");
@@ -1359,6 +1433,17 @@
       return;
     }
 
+    if (sub.mode === "COMPACTING") {
+      if (!runtime.compactingSinceAt) runtime.compactingSinceAt = Date.now();
+      runtime.compactionGraceUntil = Date.now() + 10000;
+      setPhase(
+        "COMPACTING",
+        `正在压缩上下文 (${sub.label})，已冻结误刷新与重发...`
+      );
+      scheduleTurnEvaluation(4000);
+      return;
+    }
+
     if (
       isStopButtonVisible() ||
       runtime.upstreamState === "STREAMING" ||
@@ -1377,7 +1462,8 @@
     const scopedTexts = scanConversationContext();
     const latestModelText = scopedTexts.full;
 
-    const errBanner = detectPageErrorBanner();
+    const errBanner =
+      Date.now() < runtime.compactionGraceUntil ? "" : detectPageErrorBanner();
     const retryBtn = findRetryButton();
     if (errBanner) {
       await handleDetectedError(`页面异常提示: ${errBanner}`, retryBtn);
@@ -1412,6 +1498,9 @@
     runtime.awaitingReplyForTurn = false;
     runtime.localRetryCount = 0;
     runtime.reloadCount = 0;
+    runtime.deadlockStrikes = 0;
+    runtime.deadlockReason = "";
+    runtime.lastStallProgressFp = "";
 
     if (runtime.handoffSentWaitingFinal) {
       runtime.handoffSentWaitingFinal = false;
@@ -1669,52 +1758,190 @@
     }
   }
 
-  // ==================== 7. 异常重试、网络恢复与失活自愈刷新 ====================
-  async function handleDetectedError(reason, retryBtn = null) {
-    if (!isSessionAuthorized()) return;
-    addLog("error", reason);
+  // ==================== 7. 异常重试、上下文压缩防误刷新与会话死锁熔断 ====================
+  function buildDeadlockHandoffText() {
+    const steps = parseQueueSteps(config.queueText);
+    const stepInfo =
+      config.mode === "queue"
+        ? `队列进度: 第 ${Math.min((Number(config.queueIndex) || 0) + 1, Math.max(1, steps.length))}/${steps.length} 步`
+        : `循环进度: 第 ${runtime.replyCount}/${config.maxReplies} 轮`;
+    const lastPrompt = (runtime.lastSentPrompt || "").trim().slice(0, 600);
+    const lastReply = (runtime.latestModelPreview || "").trim().slice(0, 400);
+    return [
+      "【GeminiWatcher 会话死锁冷启动续接单】",
+      `原卡死会话 URL: ${location.href}`,
+      `${stepInfo} · 已估算上下文约 ${Math.round((runtime.estTokens || 0) / 1000)}k Tokens`,
+      lastPrompt ? `最后一条待完成指令:\n${lastPrompt}` : "",
+      lastReply ? `原会话最后一条模型输出摘要:\n${lastReply}` : "",
+      "请直接承接上述最新状态继续执行，无需重复已完成部分。"
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+  }
 
-    const conn = await checkBackendConnectivity();
-    if (!conn.online) {
-      setPhase("NET_JITTER", "检测到网络断开，退避等待网络恢复...");
-      addLog("warn", "网络不可达，进入退避等待模式");
+  async function enterDeadlockState(reason) {
+    clearSilenceTimer();
+    runtime.awaitingReplyForTurn = false;
+    runtime.deadlockReason = reason;
+    setPhase(
+      "DEADLOCKED",
+      `🚨 会话疑似死锁 (${runtime.deadlockStrikes}次零进展): ${reason}`
+    );
+    addLog(
+      "error",
+      `🚨 触发会话死锁熔断 (${runtime.deadlockStrikes}次自愈均无新输出)，已停止刷新并暂停推进`
+    );
+    await chrome.storage.local.set({ enabled: false });
+    chrome.runtime.sendMessage({
+      type: "NOTIFY_EVENT",
+      priority: 2,
+      forceNotify: true,
+      title: "🚨 检测到 Gemini 会话死锁，已熔断停机",
+      message: `${reason}。连续 ${runtime.deadlockStrikes} 次自愈均无新回复产出，建议点击 HUD「复制续接单」并在新会话继续。`
+    });
+    renderHud();
+  }
+
+  function clearDeadlockState() {
+    runtime.deadlockStrikes = 0;
+    runtime.deadlockReason = "";
+    runtime.lastStallProgressFp = "";
+    runtime.reloadCount = 0;
+    runtime.localRetryCount = 0;
+    runtime.lastActivityAt = Date.now();
+    setPhase("PAUSED", "已手动解除死锁标记，可重新启动或新开会话");
+    addLog("info", "已手动清除会话死锁熔断标记");
+    renderHud();
+  }
+
+  async function handleDetectedError(reason, retryBtn = null, opts = {}) {
+    if (!isSessionAuthorized()) return;
+    if (runtime.phase === "DEADLOCKED") return;
+
+    const now = Date.now();
+    if (runtime.isHandlingErrorLock) return;
+    if (now - runtime.lastErrorHandledAt < 6000) return;
+
+    const compactionNow = detectCompactionState();
+    if (
+      !opts.compactionTimedOut &&
+      (compactionNow.active ||
+        runtime.phase === "COMPACTING" ||
+        now < runtime.compactionGraceUntil)
+    ) {
+      addLog(
+        "warn",
+        `上下文压缩保护生效中，已忽略瞬时异常 [${reason}]，防止反复刷新`
+      );
+      runtime.lastActivityAt = now;
       return;
     }
 
-    const maxLocalRetries = Number(config.retryBeforeReload ?? 1);
-    if (runtime.localRetryCount < maxLocalRetries) {
-      runtime.localRetryCount += 1;
-      setPhase(
-        "SENDING",
-        `尝试原地重试 (${runtime.localRetryCount}/${maxLocalRetries})...`
-      );
-      const btn = retryBtn || findRetryButton();
-      if (btn) {
-        addLog(
-          "warn",
-          `点击页面原地重试按钮 (${runtime.localRetryCount}/${maxLocalRetries})`
-        );
-        runtime.awaitingReplyForTurn = true;
-        runtime.lastActivityAt = Date.now();
-        btn.click();
-        return;
-      }
-      if (runtime.lastSentPrompt) {
-        addLog(
-          "warn",
-          `重新注入上一条指令 (${runtime.localRetryCount}/${maxLocalRetries})`
-        );
-        await injectAndSendPrompt(runtime.lastSentPrompt, "异常重发");
-        return;
-      }
-    }
+    runtime.isHandlingErrorLock = true;
+    runtime.lastErrorHandledAt = now;
 
-    await triggerSafeReload(reason);
+    try {
+      addLog("error", reason);
+
+      const conn = await checkBackendConnectivity();
+      if (!conn.online) {
+        setPhase("NET_JITTER", "检测到网络断开，退避等待网络恢复...");
+        addLog("warn", "网络不可达，进入退避等待模式");
+        return;
+      }
+
+      const maxLocalRetries = Number(config.retryBeforeReload ?? 1);
+      if (runtime.localRetryCount < maxLocalRetries) {
+        runtime.localRetryCount += 1;
+
+        if (isStopButtonVisible()) {
+          const stopped = tryClickStopButton();
+          if (stopped) {
+            addLog(
+              "warn",
+              `检测到停滞且生成按钮卡死，已先点击停止按钮解卡 (${runtime.localRetryCount}/${maxLocalRetries})`
+            );
+            setPhase("RECOVERING", "已点击停止按钮尝试解除卡死，等待界面解锁...");
+            await new Promise((r) => setTimeout(r, 2500));
+          }
+        }
+
+        if (detectCompactionState().active) {
+          runtime.compactingSinceAt = Date.now();
+          runtime.compactionGraceUntil = Date.now() + 10000;
+          setPhase("COMPACTING", "检测到上下文压缩启动，已中止重试等待完成...");
+          return;
+        }
+
+        setPhase(
+          "SENDING",
+          `尝试原地重试 (${runtime.localRetryCount}/${maxLocalRetries})...`
+        );
+        const btn = retryBtn || findRetryButton();
+        if (btn) {
+          addLog(
+            "warn",
+            `点击页面原地重试按钮 (${runtime.localRetryCount}/${maxLocalRetries})`
+          );
+          runtime.awaitingReplyForTurn = true;
+          runtime.lastActivityAt = Date.now();
+          btn.click();
+          return;
+        }
+        if (runtime.lastSentPrompt && !isStopButtonVisible()) {
+          addLog(
+            "warn",
+            `重新注入上一条指令 (${runtime.localRetryCount}/${maxLocalRetries})`
+          );
+          await injectAndSendPrompt(runtime.lastSentPrompt, "异常重发");
+          return;
+        }
+      }
+
+      scanConversationContext();
+      const currentFp = computeProgressFingerprint();
+      if (runtime.lastStallProgressFp && currentFp === runtime.lastStallProgressFp) {
+        runtime.deadlockStrikes += 1;
+      } else {
+        runtime.lastStallProgressFp = currentFp;
+        runtime.deadlockStrikes = Math.max(1, runtime.deadlockStrikes);
+      }
+
+      const maxStrikes = Math.max(1, Number(config.maxDeadlockStrikes) || 2);
+      if (runtime.deadlockStrikes >= maxStrikes) {
+        await enterDeadlockState(reason);
+        return;
+      }
+
+      await triggerSafeReload(reason, {
+        compactionTimedOut: Boolean(opts.compactionTimedOut)
+      });
+    } finally {
+      runtime.isHandlingErrorLock = false;
+    }
   }
 
-  async function triggerSafeReload(reason) {
-    if (!config.autoReloadOnStall) {
+  async function triggerSafeReload(reason, opts = {}) {
+    const manualForce = Boolean(opts.manualForce);
+    if (!manualForce && !config.autoReloadOnStall) {
       setPhase("PAUSED", `失活告警（未开启自动刷新）: ${reason}`);
+      return;
+    }
+    if (
+      !manualForce &&
+      !opts.compactionTimedOut &&
+      (runtime.phase === "COMPACTING" || detectCompactionState().active)
+    ) {
+      addLog("warn", `上下文压缩进行中，已拦截自动刷新: ${reason}`);
+      return;
+    }
+    const cooldownMs = Math.max(10, Number(config.reloadCooldownSec) || 25) * 1000;
+    if (
+      !manualForce &&
+      runtime.lastReloadRequestedAt &&
+      Date.now() - runtime.lastReloadRequestedAt < cooldownMs
+    ) {
+      addLog("warn", `自动刷新冷却中，跳过重复刷新请求: ${reason}`);
       return;
     }
     if (!runtime.convId) {
@@ -1722,12 +1949,13 @@
         "warn",
         "当前 URL 尚未生成会话 ID (/app/<id>)，刷新会丢失上下文，仅尝试原地重发"
       );
-      if (runtime.lastSentPrompt) {
+      if (runtime.lastSentPrompt && !isStopButtonVisible()) {
         await injectAndSendPrompt(runtime.lastSentPrompt, "无ID保护重发");
       }
       return;
     }
 
+    runtime.lastReloadRequestedAt = Date.now();
     setPhase("RECOVERING", `准备安全刷新自愈: ${reason}`);
     addLog("warn", `请求后台安全刷新: ${reason}`);
     scanConversationContext();
@@ -1736,7 +1964,11 @@
       type: "REQUEST_SAFE_RELOAD",
       reason,
       snapshot: {
+        manualForce,
+        compactionTimedOut: Boolean(opts.compactionTimedOut),
         reloadCount: runtime.reloadCount,
+        deadlockStrikes: runtime.deadlockStrikes,
+        progressFp: computeProgressFingerprint(),
         replyCount: runtime.replyCount,
         approvalCount: runtime.approvalCount,
         blockedApprovalCount: runtime.blockedApprovalCount,
@@ -1795,6 +2027,8 @@
     if (Date.now() - (record.timestamp || 0) > 10 * 60 * 1000) return;
 
     runtime.reloadCount = Number(record.reloadCount) || 1;
+    runtime.deadlockStrikes = Number(record.deadlockStrikes) || 0;
+    runtime.lastStallProgressFp = record.preReloadProgressFp || "";
     runtime.replyCount = Number(record.replyCount) || 0;
     runtime.approvalCount = Number(record.approvalCount) || 0;
     runtime.blockedApprovalCount = Number(record.blockedApprovalCount) || 0;
@@ -1806,7 +2040,7 @@
 
     addLog(
       "warn",
-      `自愈刷新后恢复会话 (第 ${runtime.reloadCount} 次刷新，原因为: ${record.reason})`
+      `自愈刷新后恢复会话 (第 ${runtime.reloadCount} 次刷新，死锁计数 ${runtime.deadlockStrikes}，原因: ${record.reason})`
     );
     if (!isSessionAuthorized()) return;
 
@@ -1823,6 +2057,40 @@
 
     const scoped = scanConversationContext();
     runtime.lastActivityAt = Date.now();
+
+    const postCompaction = detectCompactionState();
+    if (postCompaction.active) {
+      runtime.compactingSinceAt = Date.now();
+      runtime.compactionGraceUntil = Date.now() + 10000;
+      setPhase(
+        "COMPACTING",
+        `刷新恢复后检测到上下文压缩 (${postCompaction.label})，静默等待完成...`
+      );
+      addLog("info", "恢复完成：检测到正在压缩上下文，已跳过补发静候完成");
+      return;
+    }
+
+    const postSub = detectExecutionSubstate();
+    if (isStopButtonVisible() || postSub.mode === "TOOL_OR_THINKING") {
+      setPhase(
+        postSub.mode === "TOOL_OR_THINKING" ? "THINKING" : "STREAMING",
+        "刷新恢复后模型仍在运行中，继续监控不重复补发..."
+      );
+      addLog("info", "恢复完成：页面已在生成/执行中，继续监控");
+      return;
+    }
+
+    const currentFp = computeProgressFingerprint();
+    if (
+      record.preReloadProgressFp &&
+      currentFp !== record.preReloadProgressFp &&
+      runtime.modelTurns >= (record.preReloadModelCount || 0) &&
+      scoped.full
+    ) {
+      runtime.deadlockStrikes = 0;
+      runtime.reloadCount = 0;
+      runtime.lastStallProgressFp = "";
+    }
 
     const needResendLast =
       runtime.userTurns > runtime.modelTurns ||
@@ -1858,10 +2126,9 @@
     const data = event.data;
     if (!data || data.source !== "GEMINI_WATCHER_NET") return;
 
-    runtime.lastActivityAt = Date.now();
-
     switch (data.type) {
       case "UPSTREAM_START":
+        runtime.lastActivityAt = Date.now();
         runtime.upstreamState = "STREAMING";
         runtime.upstreamHttpStatus = 0;
         runtime.upstreamBytes = 0;
@@ -1878,12 +2145,16 @@
         break;
 
       case "UPSTREAM_HEADERS":
+        runtime.lastActivityAt = Date.now();
         runtime.upstreamHttpStatus = data.status || 200;
         if (data.ttfbMs) runtime.upstreamTtfbMs = data.ttfbMs;
         renderHud();
         break;
 
       case "UPSTREAM_CHUNK":
+        if ((data.deltaBytes || 0) > 0) {
+          runtime.lastActivityAt = Date.now();
+        }
         runtime.upstreamState = "STREAMING";
         runtime.upstreamHttpStatus = data.status || 200;
         runtime.upstreamTtfbMs = data.ttfbMs || runtime.upstreamTtfbMs;
@@ -1893,13 +2164,15 @@
         if (
           isSessionAuthorized() &&
           runtime.phase !== "STREAMING" &&
-          runtime.phase !== "THINKING"
+          runtime.phase !== "THINKING" &&
+          runtime.phase !== "COMPACTING"
         ) {
           setPhase("STREAMING", "正在接收上游流式数据...");
         }
         break;
 
       case "UPSTREAM_END":
+        runtime.lastActivityAt = Date.now();
         runtime.upstreamState = "COMPLETED";
         runtime.upstreamHttpStatus = data.status || 200;
         if (data.totalBytes) runtime.upstreamBytes = data.totalBytes;
@@ -1927,8 +2200,19 @@
           );
           if (isSessionAuthorized()) {
             setTimeout(() => {
+              if (
+                runtime.phase === "COMPACTING" ||
+                detectCompactionState().active ||
+                Date.now() < runtime.compactionGraceUntil
+              ) {
+                addLog("warn", "上下文压缩期间忽略瞬时上游异常，避免反复刷新");
+                return;
+              }
+              if (runtime.upstreamState === "STREAMING") {
+                return;
+              }
               handleDetectedError(`上游连接中断 (HTTP ${data.status || 0})`);
-            }, 1500);
+            }, 2600);
           } else {
             renderHud();
           }
@@ -2070,6 +2354,19 @@
       }
       .danger-title { font-size: 11px; font-weight: 700; color: #fca5a5; }
       .danger-snippet { font-size: 10.5px; color: #fecaca; line-height: 1.35; max-height: 40px; overflow: hidden; }
+
+      .deadlock-box {
+        display: none;
+        flex-direction: column;
+        gap: 6px;
+        background: rgba(136, 19, 55, 0.45);
+        border: 1px solid rgba(244, 63, 94, 0.72);
+        border-radius: 8px;
+        padding: 8px 9px;
+      }
+      .deadlock-title { font-size: 11px; font-weight: 700; color: #fda4af; }
+      .deadlock-desc { font-size: 10.5px; color: #ffe4e6; line-height: 1.35; }
+      .deadlock-btns { display: flex; gap: 5px; }
 
       .review-box {
         display: none;
@@ -2260,7 +2557,6 @@
       h("div", { className: "progress-track" }, progressFill)
     );
 
-    // 高危工具黑名单拦截横幅
     const dangerTitle = h(
       "div",
       { className: "danger-title" },
@@ -2272,6 +2568,54 @@
       { className: "danger-box" },
       dangerTitle,
       dangerSnippet
+    );
+
+    const deadlockTitle = h(
+      "div",
+      { className: "deadlock-title" },
+      "🚨 会话疑似死锁：已停止自动刷新与推进"
+    );
+    const deadlockDesc = h("div", { className: "deadlock-desc" }, "");
+    const copyHandoffBtn = h(
+      "button",
+      {
+        className: "btn primary",
+        onClick: async () => {
+          const text = buildDeadlockHandoffText();
+          try {
+            await navigator.clipboard.writeText(text);
+            addLog("ok", "已复制死锁会话续接摘要到剪贴板");
+          } catch (_) {
+            addLog("warn", "剪贴板写入受限，请通过控制台导出");
+          }
+        }
+      },
+      "📋 复制续接单"
+    );
+    const openNewChatBtn = h(
+      "button",
+      {
+        className: "btn takeover",
+        onClick: () => {
+          chrome.runtime.sendMessage({ type: "OPEN_NEW_GEMINI_SESSION" });
+        }
+      },
+      "✨ 新建会话"
+    );
+    const resetDeadlockBtn = h(
+      "button",
+      {
+        className: "btn",
+        onClick: () => clearDeadlockState()
+      },
+      "↻ 解除锁定"
+    );
+    const deadlockBox = h(
+      "div",
+      { className: "deadlock-box" },
+      deadlockTitle,
+      deadlockDesc,
+      h("div", { className: "deadlock-btns" }, copyHandoffBtn, openNewChatBtn, resetDeadlockBtn)
     );
 
     const reviewTitle = h(
@@ -2327,6 +2671,8 @@
             runtime.replyCount = 0;
             runtime.reloadCount = 0;
             runtime.localRetryCount = 0;
+            runtime.deadlockStrikes = 0;
+            runtime.deadlockReason = "";
             runtime.consecutiveBranchHits = 0;
             runtime.lastActivityAt = Date.now();
             await bindAndEnableThisSession(true);
@@ -2339,6 +2685,8 @@
             runtime.replyCount = 0;
             runtime.reloadCount = 0;
             runtime.localRetryCount = 0;
+            runtime.deadlockStrikes = 0;
+            runtime.deadlockReason = "";
             runtime.consecutiveBranchHits = 0;
             runtime.handoffSentWaitingFinal = false;
             runtime.lastActivityAt = Date.now();
@@ -2370,7 +2718,7 @@
       {
         className: "btn",
         title: "保存快照并安全刷新当前会话",
-        onClick: () => triggerSafeReload("用户手动触发安全自愈刷新")
+        onClick: () => triggerSafeReload("用户手动触发安全自愈刷新", { manualForce: true })
       },
       "安全刷新"
     );
@@ -2394,6 +2742,7 @@
       { className: "body" },
       detailBar,
       dangerBox,
+      deadlockBox,
       reviewBox,
       h("div", { className: "controls" }, toggleBtn, stepNowBtn, reloadBtn),
       h(
@@ -2459,6 +2808,9 @@
       dangerBox,
       dangerTitle,
       dangerSnippet,
+      deadlockBox,
+      deadlockTitle,
+      deadlockDesc,
       reviewBox,
       reviewTitle,
       reviewInput,
@@ -2587,6 +2939,10 @@
         return "#f59e0b";
       case "THINKING":
         return "#06b6d4";
+      case "COMPACTING":
+        return "#8b5cf6";
+      case "DEADLOCKED":
+        return "#e11d48";
       case "WAIT_REVIEW":
       case "WAIT_APPROVAL":
         return "#d97706";
@@ -2646,7 +3002,6 @@
     hudRefs.phaseBadge.style.background = color;
     hudRefs.detailText.textContent = displayDetail;
 
-    // 顶部自动审批徽章与高危拦截警示
     const approveActiveHere = shouldAutoApproveHere();
     if (isBlocked) {
       hudRefs.approveQuickBtn.textContent = `🛑已拦截(${runtime.blockedApprovalCount})`;
@@ -2663,6 +3018,16 @@
         ? "icon-btn approve-on"
         : "icon-btn";
       hudRefs.dangerBox.style.display = "none";
+    }
+
+    if (displayPhase === "DEADLOCKED") {
+      hudRefs.deadlockBox.style.display = "flex";
+      hudRefs.deadlockTitle.textContent = `🚨 会话死锁熔断 (连续 ${runtime.deadlockStrikes} 次零进展)`;
+      hudRefs.deadlockDesc.textContent =
+        runtime.deadlockReason ||
+        "继续等待或刷新当前会话无效，建议复制续接单并新开干净会话。";
+    } else {
+      hudRefs.deadlockBox.style.display = "none";
     }
 
     if (displayPhase === "WAIT_REVIEW") {
@@ -2684,21 +3049,28 @@
       lockInfo.authorized &&
       !isBlocked &&
       displayPhase !== "WAIT_REVIEW" &&
-      displayPhase !== "WAIT_APPROVAL"
+      displayPhase !== "WAIT_APPROVAL" &&
+      displayPhase !== "DEADLOCKED"
     ) {
-      const idleSec = (Date.now() - runtime.lastActivityAt) / 1000;
-      const limit =
-        runtime.execSubstate === "TOOL_OR_THINKING"
-          ? Math.max(60, Number(config.toolStalledSec) || 360)
-          : Math.max(20, Number(config.stalledSec) || 75);
+      const isCompacting =
+        displayPhase === "COMPACTING" || runtime.execSubstate === "COMPACTING";
+      const idleSec = isCompacting
+        ? (Date.now() - (runtime.compactingSinceAt || Date.now())) / 1000
+        : (Date.now() - runtime.lastActivityAt) / 1000;
+      const limit = isCompacting
+        ? Math.max(90, Number(config.compactingStalledSec) || 240)
+        : runtime.execSubstate === "TOOL_OR_THINKING"
+        ? Math.max(60, Number(config.toolStalledSec) || 360)
+        : Math.max(20, Number(config.stalledSec) || 75);
       const pct = Math.min(100, (idleSec / limit) * 100);
       hudRefs.progressFill.style.width = `${pct.toFixed(0)}%`;
-      hudRefs.progressFill.style.background =
-        pct > 75
-          ? "#ef4444"
-          : runtime.execSubstate === "TOOL_OR_THINKING"
-          ? "#06b6d4"
-          : "#10b981";
+      hudRefs.progressFill.style.background = isCompacting
+        ? "#8b5cf6"
+        : pct > 75
+        ? "#ef4444"
+        : runtime.execSubstate === "TOOL_OR_THINKING"
+        ? "#06b6d4"
+        : "#10b981";
     } else {
       hudRefs.progressFill.style.width = "0%";
     }
@@ -2716,7 +3088,6 @@
       hudRefs.toggleBtn.className = "btn warn";
     }
 
-    // 1. 连接与保活
     const netOk = runtime.browserOnline && runtime.probeOnline;
     const rttStr = runtime.probeRttMs ? ` · ${runtime.probeRttMs}ms` : "";
     hudRefs.connMetric.textContent = netOk ? `在线${rttStr}` : "网络异常/离线";
@@ -2732,13 +3103,14 @@
     ].join(" ");
     hudRefs.connSub.textContent = locks;
 
-    // 2. 上游与自动审批遥测
     const upCode = runtime.upstreamHttpStatus
       ? `(${runtime.upstreamHttpStatus})`
       : "";
     const subTag =
       runtime.execSubstate === "APPROVAL_BLOCKED"
         ? " · 🛑高危拦截"
+        : runtime.execSubstate === "COMPACTING"
+        ? " · 压缩上下文"
         : runtime.execSubstate === "TOOL_OR_THINKING"
         ? " · 思考/工具"
         : runtime.execSubstate === "APPROVAL"
@@ -2749,6 +3121,8 @@
       runtime.execSubstate === "APPROVAL_BLOCKED" ||
       runtime.upstreamState === "ERROR"
         ? "#f87171"
+        : runtime.execSubstate === "COMPACTING"
+        ? "#c4b5fd"
         : runtime.execSubstate === "TOOL_OR_THINKING"
         ? "#22d3ee"
         : runtime.upstreamState === "STREAMING"
@@ -2766,7 +3140,6 @@
       : "审批已关";
     hudRefs.upstreamSub.textContent = `${kb}KB · ${prioLabel}`;
 
-    // 3. 上下文与归档水位
     hudRefs.ctxMetric.textContent = `U:${runtime.userTurns} / M:${runtime.modelTurns} 轮`;
     const kTok =
       runtime.estTokens >= 1000
@@ -2781,7 +3154,6 @@
         ? "#fbbf24"
         : "#94a3b8";
 
-    // 4. 会话锁定与条件路由进度
     if (config.mode === "queue") {
       const steps = parseQueueSteps(config.queueText);
       hudRefs.progMetric.textContent = `队列 ${Math.min(
@@ -2838,11 +3210,15 @@
       }
 
       if (!isSessionAuthorized()) return;
+      if (runtime.phase === "DEADLOCKED") return;
 
       const generating = isStopButtonVisible();
       if (generating) {
-        runtime.lastActivityAt = Date.now();
-        if (runtime.phase !== "STREAMING" && runtime.phase !== "THINKING") {
+        if (
+          runtime.phase !== "STREAMING" &&
+          runtime.phase !== "THINKING" &&
+          runtime.phase !== "COMPACTING"
+        ) {
           setPhase("STREAMING", "检测到模型正在渲染输出...");
         }
       }
@@ -2850,7 +3226,8 @@
       if (
         runtime.phase !== "RECOVERING" &&
         runtime.phase !== "WAIT_REVIEW" &&
-        runtime.phase !== "WAIT_APPROVAL"
+        runtime.phase !== "WAIT_APPROVAL" &&
+        runtime.phase !== "COMPACTING"
       ) {
         scheduleTurnEvaluation();
       }
@@ -2885,7 +3262,6 @@
 
       const authorized = isSessionAuthorized();
 
-      // 高危黑名单拦截挂起保护（无论自动推进还是手动聊天均保持告警与防刷新状态）
       if (sub.mode === "APPROVAL_BLOCKED") {
         runtime.lastActivityAt = Date.now();
         tryPerformFastAutoApproval();
@@ -2940,13 +3316,51 @@
         }
       }
 
+      // 上下文压缩保护态：压缩期间完全冻结误刷新与重发，仅超过 compactingStalledSec 才判定压缩卡死
+      if (authorized && sub.mode === "COMPACTING" && runtime.phase !== "DEADLOCKED") {
+        if (!runtime.compactingSinceAt) {
+          runtime.compactingSinceAt = Date.now();
+          addLog("info", `检测到上下文压缩 (${sub.label})，已启用防误刷新保护`);
+        }
+        runtime.compactionGraceUntil = Date.now() + 10000;
+        runtime.lastActivityAt = Date.now();
+        const compactSec = (Date.now() - runtime.compactingSinceAt) / 1000;
+        const compactLimit = Math.max(90, Number(config.compactingStalledSec) || 240);
+        if (runtime.phase !== "COMPACTING") {
+          setPhase("COMPACTING", `上下文压缩中 (${sub.label})，防刷新保护已开启...`);
+        }
+        if (compactSec >= compactLimit) {
+          runtime.compactingSinceAt = Date.now();
+          await handleDetectedError(
+            `上下文压缩持续卡死超过 ${Math.round(compactSec)}s`,
+            null,
+            { isStall: true, compactionTimedOut: true }
+          );
+        }
+        renderHud();
+        return;
+      } else if (runtime.phase === "COMPACTING" && sub.mode !== "COMPACTING") {
+        runtime.compactingSinceAt = 0;
+        runtime.compactionGraceUntil = Date.now() + 10000;
+        runtime.lastActivityAt = Date.now();
+        addLog("ok", "上下文压缩已完成，进入 10s 续接稳定缓冲期");
+        if (authorized) {
+          setPhase("THINKING", "上下文压缩完毕，等待模型继续输出...");
+          scheduleTurnEvaluation(3500);
+        } else {
+          setPhase("PAUSED", "上下文压缩完毕");
+        }
+      }
+
       if (
         authorized &&
         runtime.phase !== "NET_JITTER" &&
         runtime.phase !== "RECOVERING" &&
         runtime.phase !== "COMPLETED" &&
         runtime.phase !== "WAIT_REVIEW" &&
-        runtime.phase !== "WAIT_APPROVAL"
+        runtime.phase !== "WAIT_APPROVAL" &&
+        runtime.phase !== "DEADLOCKED" &&
+        runtime.phase !== "COMPACTING"
       ) {
         const idleSec = (Date.now() - runtime.lastActivityAt) / 1000;
         const stallLimit =
@@ -2954,7 +3368,8 @@
             ? Math.max(60, Number(config.toolStalledSec) || 360)
             : Math.max(20, Number(config.stalledSec) || 75);
 
-        const bannerErr = detectPageErrorBanner();
+        const inCompactionGrace = Date.now() < runtime.compactionGraceUntil;
+        const bannerErr = inCompactionGrace ? "" : detectPageErrorBanner();
         if (bannerErr && runtime.phase !== "SENDING") {
           await handleDetectedError(`检测到报错提示: ${bannerErr}`);
           return;
@@ -2973,7 +3388,9 @@
           await handleDetectedError(
             `${
               sub.mode === "TOOL_OR_THINKING" ? "工具/思考长任务" : "上游响应"
-            }停滞超过 ${Math.round(idleSec)}s`
+            }停滞无新输出超过 ${Math.round(idleSec)}s`,
+            null,
+            { isStall: true }
           );
           return;
         }
@@ -3015,6 +3432,19 @@
           autoApproveBlacklistEnabled: saved.autoApproveBlacklistEnabled,
           autoApproveBlacklist: saved.autoApproveBlacklist,
           migratedV122Blacklist: true
+        });
+      }
+
+      if (!saved.migratedV123DeadlockCompaction) {
+        if (!saved.compactingStalledSec) saved.compactingStalledSec = 240;
+        if (!saved.maxDeadlockStrikes) saved.maxDeadlockStrikes = 2;
+        if (!saved.reloadCooldownSec) saved.reloadCooldownSec = 25;
+        saved.migratedV123DeadlockCompaction = true;
+        Object.assign(migrationPatch, {
+          compactingStalledSec: saved.compactingStalledSec,
+          maxDeadlockStrikes: saved.maxDeadlockStrikes,
+          reloadCooldownSec: saved.reloadCooldownSec,
+          migratedV123DeadlockCompaction: true
         });
       }
 
@@ -3101,7 +3531,13 @@
           runtime.consecutiveBranchHits = 0;
           ensureSilentAudioKeepAlive();
           addLog("ok", "当前会话已激活为主推进目标");
-          if (runtime.phase === "PAUSED" || runtime.phase === "OBSERVE_ONLY") {
+          if (
+            runtime.phase === "PAUSED" ||
+            runtime.phase === "OBSERVE_ONLY" ||
+            runtime.phase === "DEADLOCKED"
+          ) {
+            runtime.deadlockStrikes = 0;
+            runtime.deadlockReason = "";
             setPhase("IDLE", "已锁定本会话，正在检查当前对话轮次...");
             scheduleTurnEvaluation(1500);
           }
@@ -3115,12 +3551,14 @@
           runtime.awaitingReplyForTurn = false;
           stopSilentAudioKeepAlive();
           addLog("warn", "已暂停自动追问");
-          setPhase(
-            "PAUSED",
-            config.autoApproveTools && config.autoApproveWhenPaused
-              ? "自动追问已暂停（自动审批+高危黑名单仍守护中）"
-              : "自动推进已暂停"
-          );
+          if (runtime.phase !== "DEADLOCKED") {
+            setPhase(
+              "PAUSED",
+              config.autoApproveTools && config.autoApproveWhenPaused
+                ? "自动追问已暂停（自动审批+高危黑名单仍守护中）"
+                : "自动推进已暂停"
+            );
+          }
         }
       }
       renderHud();
@@ -3162,6 +3600,9 @@
         runtime.mainStepSentCount = 0;
         runtime.reloadCount = 0;
         runtime.localRetryCount = 0;
+        runtime.deadlockStrikes = 0;
+        runtime.deadlockReason = "";
+        runtime.lastStallProgressFp = "";
         runtime.branchHitCount = 0;
         runtime.consecutiveBranchHits = 0;
         runtime.handoffSentWaitingFinal = false;
@@ -3170,6 +3611,17 @@
         runtime.lastModelSignature = "";
         addLog("info", "已重置轮次、审批/拦截计数与分支状态");
         renderHud();
+        sendResponse({ ok: true });
+        return false;
+      }
+
+      if (msg.action === "GET_DEADLOCK_HANDOFF") {
+        sendResponse({ ok: true, text: buildDeadlockHandoffText() });
+        return false;
+      }
+
+      if (msg.action === "CLEAR_DEADLOCK") {
+        clearDeadlockState();
         sendResponse({ ok: true });
         return false;
       }
@@ -3190,7 +3642,7 @@
   acquireWebLock();
   acquireScreenWakeLock();
   connectBackgroundPort();
-  addLog("info", "GeminiWatcher v1.2.2 已挂载 (自动审批 + 高危黑名单保护)");
+  addLog("info", "GeminiWatcher v1.2.3 已挂载 (上下文压缩保护 + 会话死锁熔断)");
   initConfigSync();
   startDomObserver();
   startLifecycleTicker();
