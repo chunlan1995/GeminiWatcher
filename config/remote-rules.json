@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "minExtensionVersion": "2.0.0",
+  "updatedAt": "2026-12-10T00:00:00Z",
+  "notes": "GeminiWatcher 云端热更新规则与 DOM 选择器基线（纯数据配置，遵循 Chrome MV3 规范，无需重新加载扩展即可生效）",
+  "selectors": {
+    "editor": [
+      "rich-textarea div.ql-editor[contenteditable=\"true\"]",
+      "rich-textarea div[contenteditable=\"true\"]",
+      "div[role=\"textbox\"][contenteditable=\"true\"]",
+      "div.ql-editor[contenteditable=\"true\"]"
+    ],
+    "sendButton": [
+      "button.send-button",
+      "button[aria-label*=\"Send\" i]:not([aria-label*=\"Stop\" i])",
+      "button[aria-label*=\"Submit\" i]:not([aria-label*=\"Stop\" i])",
+      "button[aria-label*=\"发送\"]:not([aria-label*=\"停止\"])",
+      "button[aria-label*=\"傳送\"]:not([aria-label*=\"停止\"])",
+      "button[data-test-id=\"send-button\"]"
+    ],
+    "stopButton": [
+      "button[aria-label*=\"Stop\" i]",
+      "button[aria-label*=\"停止\"]",
+      "button.stop",
+      "button[data-test-id=\"stop-button\"]"
+    ],
+    "userQuery": [
+      "user-query",
+      ".user-query-container",
+      "[data-test-id=\"user-query\"]"
+    ],
+    "modelResponse": [
+      "model-response",
+      ".response-container",
+      "message-content"
+    ],
+    "thoughts": [
+      "model-thoughts",
+      "thought-view",
+      "thinking-process",
+      "[data-test-id*=\"thought\" i]",
+      ".thought-container",
+      ".thoughts-container"
+    ],
+    "spinners": [
+      "mat-spinner",
+      "mat-progress-spinner",
+      "mat-progress-bar",
+      "[role=\"progressbar\"]",
+      ".tool-call-in-progress"
+    ],
+    "retryButton": [
+      "button[aria-label*=\"Retry\" i]",
+      "button[aria-label*=\"Try again\" i]",
+      "button[aria-label*=\"Regenerate\" i]",
+      "button[aria-label*=\"重试\"]",
+      "button[aria-label*=\"重試\"]",
+      "button[aria-label*=\"重新生成\"]"
+    ],
+    "compaction": [
+      "mat-snack-bar-container",
+      "simple-snack-bar",
+      "[role=\"status\"]",
+      "[aria-live=\"polite\"]",
+      "[aria-live=\"assertive\"]",
+      "[data-test-id*=\"compact\" i]",
+      "[class*=\"compact\" i]",
+      "[class*=\"summariz\" i]",
+      "model-thoughts",
+      "thought-view",
+      ".thought-container"
+    ],
+    "errorBanner": [
+      "mat-snack-bar-container",
+      "simple-snack-bar",
+      ".error-banner",
+      "[role=\"alert\"]"
+    ]
+  },
+  "extraCompactionKeywords": [],
+  "extraErrorBannerKeywords": [],
+  "extraVerificationKeywords": [],
+  "extraVerificationExclude": []
+}

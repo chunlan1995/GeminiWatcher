@@ -2,169 +2,320 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <title>GeminiWatcher v1.2.4 控制台</title>
+  <title>GeminiWatcher v2.0.0 控制台</title>
   <style>
-    :root {
-      color-scheme: dark;
-    }
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
     body {
-      width: 388px;
-      min-width: 340px;
+      width: 408px;
+      min-width: 348px;
       margin: 0;
-      padding: 13px;
-      box-sizing: border-box;
-      background: #0f172a;
+      padding: 0;
+      background: #0b1220;
       color: #e2e8f0;
-      font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+      font-family: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
       font-size: 12.5px;
+      line-height: 1.45;
     }
-    @media (min-width: 400px) {
+    @media (min-width: 420px) {
       body { width: 100%; }
+    }
+
+    /* Sticky Top Chrome */
+    .sticky-top {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(11, 18, 32, 0.96);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid #1e293b;
     }
     .top-bar {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      margin-bottom: 9px;
-      padding-bottom: 8px;
-      border-bottom: 1px solid #1e293b;
+      gap: 8px;
+      padding: 10px 12px 8px;
     }
-    .title {
-      font-size: 14px;
-      font-weight: 700;
-      color: #f8fafc;
+    .brand {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 7px;
+      min-width: 0;
     }
+    .brand img { width: 20px; height: 20px; border-radius: 5px; flex: 0 0 auto; }
+    .brand-name { font-size: 13.5px; font-weight: 800; color: #f8fafc; white-space: nowrap; }
+    .ver-tag { font-size: 10.5px; color: #64748b; font-weight: 600; }
     .pill {
-      font-size: 10.5px;
+      font-size: 10px;
       padding: 2px 7px;
       border-radius: 999px;
       background: #334155;
       color: #f8fafc;
       font-weight: 700;
+      white-space: nowrap;
     }
-    .live-card {
+    .top-actions { display: flex; align-items: center; gap: 5px; flex: 0 0 auto; }
+    .save-pill {
+      font-size: 10px;
+      color: #4ade80;
+      opacity: 0;
+      transition: opacity 0.2s;
+      white-space: nowrap;
+    }
+    .save-pill.show { opacity: 1; }
+
+    .update-strip {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 12px;
+      background: linear-gradient(90deg, rgba(37, 99, 235, 0.28), rgba(14, 165, 233, 0.22));
+      border-top: 1px solid rgba(56, 189, 248, 0.35);
+      font-size: 11.5px;
+      color: #bae6fd;
+    }
+
+    /* 4-Tab Bar */
+    .tab-bar {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 4px;
+      padding: 0 10px 8px;
+    }
+    .tab-btn {
+      padding: 6px 4px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: #94a3b8;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .tab-btn:hover { background: rgba(30, 41, 59, 0.7); color: #e2e8f0; }
+    .tab-btn.active {
       background: #1e293b;
-      border: 1px solid #334155;
-      border-radius: 10px;
-      padding: 9px 10px;
-      margin-bottom: 10px;
+      border-color: rgba(56, 189, 248, 0.45);
+      color: #f8fafc;
     }
-    .lock-banner {
+
+    /* Tab Content */
+    .content { padding: 11px 12px 16px; }
+    .tab-pane { display: none; flex-direction: column; gap: 10px; }
+    .tab-pane.active { display: flex; }
+
+    /* Cards */
+    .card {
+      background: #131d31;
+      border: 1px solid #24324a;
+      border-radius: 10px;
+      padding: 10px 11px;
+    }
+    .card-hdr {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 6px;
-      margin-top: 6px;
-      padding: 5px 8px;
-      border-radius: 6px;
-      background: #0f172a;
+      gap: 8px;
+      margin-bottom: 7px;
+    }
+    .card-title {
+      font-size: 11.5px;
+      font-weight: 700;
+      color: #93c5fd;
+      letter-spacing: 0.2px;
+    }
+
+    /* Hero Controls */
+    .hero-btn {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 9px;
+      border: 1px solid #3b82f6;
+      background: linear-gradient(135deg, #2563eb, #1d4ed8);
+      color: #fff;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      margin-bottom: 7px;
+    }
+    .hero-btn:hover { filter: brightness(1.08); }
+    .hero-btn.running {
+      background: linear-gradient(135deg, #b45309, #92400e);
+      border-color: #f59e0b;
+    }
+    .hero-btn.takeover {
+      background: linear-gradient(135deg, #0f766e, #115e59);
+      border-color: #14b8a6;
+    }
+    .quick-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 5px;
+    }
+
+    /* Buttons */
+    button {
+      padding: 6px 9px;
+      border-radius: 7px;
       border: 1px solid #334155;
+      background: #1e293b;
+      color: #e2e8f0;
+      font-weight: 600;
+      font-size: 11.5px;
+      cursor: pointer;
+      transition: background 0.14s, border-color 0.14s;
+    }
+    button:hover { background: #2c3c55; }
+    button.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
+    button.primary:hover { background: #1d4ed8; }
+    button.success { background: #15803d; border-color: #22c55e; color: #fff; }
+    button.success:hover { background: #16a34a; }
+    button.warn { background: #b45309; border-color: #f59e0b; color: #fff; }
+    button.accent { background: #0f766e; border-color: #14b8a6; color: #fff; }
+    button.danger { color: #fca5a5; border-color: rgba(248, 113, 113, 0.35); }
+    button.danger:hover { background: rgba(239, 68, 68, 0.22); }
+    .mini-btn { padding: 3px 7px; font-size: 11px; border-radius: 6px; flex: 0 0 auto; }
+    .mini-btn.has-upd {
+      background: rgba(37, 99, 235, 0.35);
+      border-color: #60a5fa;
+      color: #bfdbfe;
+    }
+
+    /* Alert Boxes */
+    .alert-box {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      border-radius: 9px;
+      padding: 9px 10px;
+    }
+    .alert-box.deadlock { background: rgba(136, 19, 55, 0.42); border: 1px solid #f43f5e; }
+    .alert-box.review { background: rgba(120, 53, 15, 0.35); border: 1px solid #f59e0b; }
+    .alert-box.blocked { background: rgba(127, 29, 29, 0.44); border: 1px solid #ef4444; }
+
+    /* Telemetry */
+    .token-bar-wrap {
+      margin: 7px 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .token-bar-hdr {
+      display: flex;
+      justify-content: space-between;
       font-size: 11px;
+      color: #94a3b8;
+    }
+    .token-track {
+      height: 6px;
+      background: #0b1220;
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid #1e293b;
+    }
+    .token-fill {
+      height: 100%;
+      width: 0%;
+      background: #22c55e;
+      transition: width 0.3s ease, background 0.3s ease;
     }
     .live-grid {
       display: grid;
       grid-template-columns: 1fr 1fr;
-      gap: 5px 8px;
+      gap: 6px;
       margin-top: 6px;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 11px;
     }
-    .live-item { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .live-item span { color: #94a3b8; }
-    .live-preview {
-      margin-top: 6px;
+    .live-cell {
+      background: #0b1220;
+      border: 1px solid #1e293b;
+      border-radius: 7px;
       padding: 5px 7px;
-      background: #0f172a;
-      border-radius: 6px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .live-cell span { color: #64748b; }
+    .live-preview {
+      margin-top: 7px;
+      padding: 6px 8px;
+      background: #0b1220;
+      border-radius: 7px;
       border-left: 2px solid #38bdf8;
       font-size: 11px;
       color: #cbd5e1;
-      max-height: 42px;
+      max-height: 44px;
       overflow: hidden;
     }
-    .review-remote-box {
-      display: none;
-      flex-direction: column;
-      gap: 6px;
-      background: rgba(120, 53, 15, 0.35);
-      border: 1px solid #f59e0b;
-      border-radius: 8px;
-      padding: 8px;
-      margin-bottom: 10px;
-    }
-    .deadlock-remote-box {
-      display: none;
-      flex-direction: column;
-      gap: 6px;
-      background: rgba(136, 19, 55, 0.42);
-      border: 1px solid #f43f5e;
-      border-radius: 8px;
-      padding: 8px;
-      margin-bottom: 10px;
-    }
-    .preset-bar {
-      background: #172033;
-      border: 1px solid #334155;
-      border-radius: 8px;
-      padding: 8px;
-      margin-bottom: 10px;
-    }
-    .preset-row {
-      display: flex;
-      gap: 6px;
-      margin-top: 5px;
-    }
-    .approve-card {
-      background: rgba(20, 83, 45, 0.22);
-      border: 1px solid rgba(34, 197, 94, 0.35);
-      border-radius: 8px;
-      padding: 8px 10px;
-      margin-bottom: 10px;
-    }
-    .blacklist-subbox {
-      margin-top: 7px;
-      padding-top: 7px;
-      border-top: 1px dashed rgba(248, 113, 113, 0.35);
-    }
-    .section-hdr {
+
+    /* Multi-Tab Sessions List */
+    .session-list { display: flex; flex-direction: column; gap: 5px; }
+    .session-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      margin: 11px 0 6px;
+      gap: 6px;
+      padding: 6px 8px;
+      border-radius: 8px;
+      background: #0b1220;
+      border: 1px solid #1e293b;
     }
-    .section-title {
-      font-size: 11px;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-      color: #94a3b8;
-      margin: 0;
-    }
-    .link-btn {
-      background: none;
-      border: none;
-      padding: 0;
-      flex: 0 0 auto;
-      color: #60a5fa;
-      font-size: 11px;
+    .session-row.bound { border-color: rgba(20, 184, 166, 0.55); background: rgba(15, 118, 110, 0.14); }
+    .session-meta { min-width: 0; flex: 1; }
+    .session-title {
+      font-size: 11.5px;
       font-weight: 600;
+      color: #f1f5f9;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .session-sub {
+      font-size: 10.5px;
+      color: #94a3b8;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .session-btns { display: flex; gap: 4px; flex: 0 0 auto; }
+
+    /* Quick Switches */
+    .quick-switches {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }
+    .q-toggle {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 7px 8px;
+      border-radius: 8px;
+      background: #0b1220;
+      border: 1px solid #1e293b;
+      font-size: 11.5px;
       cursor: pointer;
     }
-    .link-btn:hover { background: none; color: #93c5fd; text-decoration: underline; }
+
+    /* Form Controls */
     .switch-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      background: #1e293b;
-      padding: 7px 10px;
+      gap: 8px;
+      padding: 7px 9px;
       border-radius: 8px;
+      background: #0b1220;
+      border: 1px solid #1e293b;
       margin-bottom: 6px;
-      border: 1px solid #334155;
     }
+    .switch-row:last-child { margin-bottom: 0; }
+    .switch-row label { cursor: pointer; flex: 1; font-size: 12px; color: #e2e8f0; }
     .field { margin-bottom: 8px; }
+    .field:last-child { margin-bottom: 0; }
     .field label {
       display: flex;
       justify-content: space-between;
@@ -176,8 +327,7 @@
     }
     select, textarea, input[type="text"], input[type="number"] {
       width: 100%;
-      box-sizing: border-box;
-      background: #1e293b;
+      background: #0b1220;
       color: #f8fafc;
       border: 1px solid #334155;
       border-radius: 7px;
@@ -185,413 +335,657 @@
       font-size: 12px;
       font-family: inherit;
     }
-    textarea { resize: vertical; line-height: 1.4; }
+    select:focus, textarea:focus, input:focus {
+      outline: none;
+      border-color: #38bdf8;
+    }
+    textarea { resize: vertical; line-height: 1.42; }
     .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
+    .hint { font-size: 10.5px; color: #64748b; margin-top: 3px; line-height: 1.4; }
 
-    .rules-box {
-      display: flex;
-      flex-direction: column;
-      gap: 7px;
-      margin-bottom: 8px;
-    }
-    .rule-card {
-      background: #172033;
-      border: 1px solid #334155;
-      border-radius: 8px;
-      padding: 8px;
-    }
-    .rule-card.disabled { opacity: 0.56; }
-    .rule-top {
-      display: flex;
-      align-items: center;
-      gap: 5px;
-      margin-bottom: 6px;
-    }
-    .rule-top input[type="text"] {
-      flex: 1;
-      padding: 4px 7px;
-      font-weight: 600;
-      font-size: 11.5px;
-      background: #0f172a;
-    }
-    .mini-btn {
-      flex: 0 0 auto;
-      padding: 3px 7px;
-      font-size: 11px;
-      border-radius: 5px;
-      background: #1e293b;
-      border: 1px solid #334155;
-      color: #cbd5e1;
-      cursor: pointer;
-    }
-    .mini-btn:hover { background: #334155; }
-    .mini-btn.accent { background: #0f766e; border-color: #14b8a6; color: #fff; }
-    .mini-btn.danger { color: #fca5a5; border-color: rgba(248, 113, 113, 0.35); }
-    .mini-btn.danger:hover { background: rgba(239, 68, 68, 0.2); }
-    .rule-row2 {
+    /* Segmented Mode Control */
+    .segmented {
       display: grid;
       grid-template-columns: 1fr 1fr;
-      gap: 6px;
-      margin-bottom: 6px;
+      gap: 4px;
+      padding: 3px;
+      background: #0b1220;
+      border: 1px solid #24324a;
+      border-radius: 9px;
+      margin-bottom: 8px;
     }
-    .rule-action-row {
+    .seg-btn {
+      padding: 6px;
+      border: none;
+      border-radius: 7px;
+      background: transparent;
+      color: #94a3b8;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .seg-btn.active { background: #2563eb; color: #fff; }
+
+    /* Visual Queue Step Pills */
+    .step-pills {
       display: flex;
-      gap: 6px;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-bottom: 7px;
+    }
+    .step-pill {
+      padding: 3px 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      background: #0b1220;
+      border: 1px solid #334155;
+      color: #94a3b8;
+      cursor: pointer;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .step-pill.done { color: #4ade80; border-color: rgba(34, 197, 94, 0.35); }
+    .step-pill.current { background: rgba(37, 99, 235, 0.3); border-color: #60a5fa; color: #f8fafc; font-weight: 700; }
+
+    /* Accordion */
+    details.acc {
+      background: #131d31;
+      border: 1px solid #24324a;
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    details.acc > summary {
+      list-style: none;
+      display: flex;
       align-items: center;
-      margin-bottom: 6px;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 11px;
+      cursor: pointer;
+      font-weight: 700;
+      font-size: 12px;
+      color: #f1f5f9;
+      user-select: none;
     }
-    .rule-action-row select { flex: 1; padding: 4px 6px; font-size: 11.5px; background: #0f172a; }
-    .rule-action-row input[type="number"] {
-      width: 64px;
-      flex: 0 0 64px;
-      padding: 4px 6px;
-      font-size: 11.5px;
-      background: #0f172a;
+    details.acc > summary::-webkit-details-marker { display: none; }
+    details.acc[open] > summary {
+      border-bottom: 1px solid #24324a;
+      background: rgba(30, 41, 59, 0.4);
     }
-    .rule-card textarea, .rule-card select, .rule-card input[type="text"] {
-      background: #0f172a;
-      font-size: 11.5px;
-      padding: 5px 7px;
+    .acc-body { padding: 10px 11px; }
+    .acc-badge {
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: #1e293b;
+      color: #93c5fd;
     }
-    .rule-sub-input { margin-bottom: 6px; }
-    .tester-box {
-      background: #172033;
-      border: 1px dashed #334155;
+
+    /* Compact Collapsible Branch Rules */
+    .rules-box { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+    .rule-card {
+      background: #0b1220;
+      border: 1px solid #24324a;
       border-radius: 8px;
-      padding: 8px;
-      margin-bottom: 10px;
+      overflow: hidden;
     }
+    .rule-card.disabled { opacity: 0.55; }
+    .rule-summary {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 8px;
+      cursor: pointer;
+    }
+    .rule-name-text {
+      flex: 1;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: #f1f5f9;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .rule-tag {
+      font-size: 10px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: #1e293b;
+      color: #94a3b8;
+      flex: 0 0 auto;
+    }
+    .rule-details {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px;
+      border-top: 1px solid #1e293b;
+      background: rgba(19, 29, 49, 0.55);
+    }
+    .rule-card.expanded .rule-details { display: flex; }
+
+    /* Watchdog Profile Cards */
+    .profile-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+      margin-bottom: 8px;
+    }
+    .profile-card {
+      padding: 8px 7px;
+      border-radius: 8px;
+      background: #0b1220;
+      border: 1px solid #24324a;
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .profile-card:hover { border-color: #475569; }
+    .profile-card.active {
+      border-color: #38bdf8;
+      background: rgba(14, 165, 233, 0.14);
+    }
+    .profile-name { font-size: 11.5px; font-weight: 700; color: #f8fafc; }
+    .profile-sub { font-size: 10px; color: #94a3b8; line-height: 1.3; }
+
     .tester-out {
       margin-top: 6px;
       font-size: 11px;
-      line-height: 1.4;
+      line-height: 1.45;
       color: #cbd5e1;
-      background: #0f172a;
-      padding: 6px 8px;
+      background: #0b1220;
+      padding: 7px 8px;
       border-radius: 6px;
+      border: 1px solid #1e293b;
       white-space: pre-wrap;
-      max-height: 120px;
+      max-height: 130px;
       overflow-y: auto;
       display: none;
     }
 
-    .btn-row { display: flex; gap: 6px; margin-top: 10px; }
-    button {
-      flex: 1;
-      padding: 7px 10px;
-      border-radius: 7px;
-      border: 1px solid #334155;
-      background: #1e293b;
-      color: #e2e8f0;
-      font-weight: 600;
-      font-size: 12px;
-      cursor: pointer;
-    }
-    button:hover { background: #334155; }
-    button.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
-    button.primary:hover { background: #1d4ed8; }
-    .hint { font-size: 10.5px; color: #64748b; margin-top: 3px; line-height: 1.35; }
     #toast {
-      margin-top: 8px;
-      text-align: center;
+      position: fixed;
+      left: 50%;
+      bottom: 12px;
+      transform: translateX(-50%);
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.96);
+      border: 1px solid #38bdf8;
+      color: #f8fafc;
       font-size: 11.5px;
-      color: #4ade80;
-      min-height: 16px;
+      font-weight: 600;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.55);
+      z-index: 99;
+      display: none;
+      white-space: nowrap;
+      max-width: 92%;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
   </style>
 </head>
 <body>
-  <div class="top-bar">
-    <div class="title">
-      <span>GeminiWatcher v1.2.4</span>
-      <span id="livePhase" class="pill">未连接</span>
-    </div>
-    <button id="openSidePanelBtn" class="mini-btn">侧边栏常驻</button>
-  </div>
-
-  <!-- 实时遥测与单会话绑定状态 -->
-  <div class="live-card">
-    <div id="liveDetail" style="font-size:11.5px;color:#93c5fd;">请打开 gemini.google.com 标签页</div>
-    <div class="lock-banner">
-      <span id="lockStatusText" style="color:#cbd5e1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">🔒 单会话锁定：未绑定</span>
-      <button type="button" id="bindCurrentTabBtn" class="mini-btn accent">锁定当前标签页</button>
-    </div>
-    <div class="live-grid">
-      <div class="live-item"><span>会话: </span><strong id="liveConv">--</strong></div>
-      <div class="live-item"><span>网络: </span><strong id="liveNet">--</strong></div>
-      <div class="live-item"><span>上下文: </span><strong id="liveCtx">--</strong></div>
-      <div class="live-item"><span>上游: </span><strong id="liveUp">--</strong></div>
-      <div class="live-item"><span>进度: </span><strong id="liveProg">--</strong></div>
-      <div class="live-item"><span>自动审批: </span><strong id="liveApproval" style="color:#4ade80;">0 次</strong></div>
-    </div>
-    <div id="livePreview" class="live-preview">等待上游回复遥测...</div>
-  </div>
-
-  <!-- 会话死锁熔断一键续接框 -->
-  <div id="remoteDeadlockBox" class="deadlock-remote-box">
-    <div id="remoteDeadlockTitle" style="font-size:11.5px;font-weight:700;color:#fda4af;">🚨 会话疑似死锁，已停止自动刷新与推进</div>
-    <div id="remoteDeadlockDesc" style="font-size:11px;color:#ffe4e6;line-height:1.35;"></div>
-    <div style="display:flex;gap:6px;">
-      <button type="button" id="remoteCopyHandoffBtn" class="primary">📋 复制续接单</button>
-      <button type="button" id="remoteNewSessionBtn" style="background:#0f766e;border-color:#14b8a6;color:#fff;">✨ 新建干净会话</button>
-      <button type="button" id="remoteClearDeadlockBtn">↻ 解除</button>
-    </div>
-  </div>
-
-  <!-- 远程人工核验审批框 -->
-  <div id="remoteReviewBox" class="review-remote-box">
-    <div id="remoteReviewTitle" style="font-size:11.5px;font-weight:700;color:#fcd34d;">🔍 待人工核验截图或里程碑</div>
-    <div id="remoteReviewExcerpt" style="font-size:11px;color:#fef3c7;background:rgba(15,23,42,0.65);border:1px solid rgba(245,158,11,0.3);border-radius:6px;padding:5px 7px;max-height:76px;overflow-y:auto;line-height:1.4;white-space:pre-wrap;display:none;"></div>
-    <input type="text" id="remoteReviewNote" placeholder="可选：输入核验确认说明或打回重修批注..." style="background:#0f172a;font-size:11.5px;" />
-    <div style="display:flex;gap:6px;">
-      <button type="button" id="remoteApproveBtn" style="background:#15803d;border-color:#22c55e;color:#fff;">✓ 确认继续</button>
-      <button type="button" id="remoteRejectBtn" style="background:#b45309;border-color:#f59e0b;color:#fff;">✕ 打回重修</button>
-      <button type="button" id="remoteOpenModalBtn" style="flex:0 0 auto;padding:5px 8px;">🪟 弹窗</button>
-    </div>
-  </div>
-
-  <!-- 工具弹窗极速自动审批 & 高危黑名单拦截专区 -->
-  <div class="approve-card">
-    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
-      <label for="autoApproveTools" style="font-weight:700;color:#86efac;font-size:12px;">⚡ 工具调用弹窗自动审批 (MCP / 工具权限)</label>
-      <input type="checkbox" id="autoApproveTools" />
-    </div>
-    <div class="field" style="margin-bottom:6px;">
-      <label for="autoApprovePriority" style="font-size:11px;color:#cbd5e1;">按钮点击优先级策略</label>
-      <select id="autoApprovePriority" style="background:#0f172a;padding:5px 7px;font-size:11.5px;">
-        <option value="always_first">优先点击「始终允许」，若无则点击「允许 / 允许一次」</option>
-        <option value="once_first">优先点击「允许一次 / 允许」，最后回退「始终允许」</option>
-      </select>
-    </div>
-    <div style="display:flex;align-items:center;justify-content:space-between;">
-      <label for="autoApproveWhenPaused" style="font-size:11px;color:#cbd5e1;">手动对话时也自动审批 (无需开启自动追问)</label>
-      <input type="checkbox" id="autoApproveWhenPaused" />
-    </div>
-
-    <div class="blacklist-subbox">
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:5px;">
-        <label for="autoApproveBlacklistEnabled" style="font-weight:700;color:#fca5a5;font-size:11.5px;">🛑 高危操作黑名单拦截 (命中暂停点击并桌面告警)</label>
-        <input type="checkbox" id="autoApproveBlacklistEnabled" />
+  <div class="sticky-top">
+    <div class="top-bar">
+      <div class="brand">
+        <img src="../icons/icon48.png" alt="GW" />
+        <span class="brand-name">GeminiWatcher</span>
+        <span id="versionTag" class="ver-tag">v2.0.0</span>
+        <span id="livePhase" class="pill">未连接</span>
       </div>
-      <div id="blacklistFieldWrap">
-        <textarea id="autoApproveBlacklist" rows="2" style="background:#0f172a;font-size:11px;padding:5px 7px;" placeholder="逗号或换行分隔高危词/正则，如: delete_file, 删除, 覆盖, rm -rf, D:\BlueMS"></textarea>
-        <div class="hint">当授权弹窗卡片描述中命中任一词条或 <code>/正则/i</code> 时，立即中止自动点击并推送高优告警。</div>
+      <div class="top-actions">
+        <span id="savePill" class="save-pill">✓ 已自动保存</span>
+        <button id="openUpdaterTopBtn" class="mini-btn" title="GitHub 自更新中心 (免 git pull)">更新</button>
+        <button id="openSidePanelBtn" class="mini-btn" title="在浏览器侧边栏常驻打开">侧边栏</button>
       </div>
     </div>
+
+    <div id="updateStrip" class="update-strip">
+      <span id="updateStripText">✨ 发现 GitHub 新版本</span>
+      <button id="updateStripBtn" class="mini-btn primary">一键原地更新</button>
+    </div>
+
+    <div class="tab-bar">
+      <button type="button" class="tab-btn active" data-tab="monitor">📡 监控</button>
+      <button type="button" class="tab-btn" data-tab="drive">🚀 推进</button>
+      <button type="button" class="tab-btn" data-tab="guard">🛡️ 守护</button>
+      <button type="button" class="tab-btn" data-tab="system">⚙️ 系统</button>
+    </div>
   </div>
 
-  <!-- 自动挂载 @工具 / MCP 扩展专区 -->
-  <div style="background:rgba(30,58,138,0.22);border:1px solid rgba(96,165,250,0.42);border-radius:10px;padding:9px 10px;margin-bottom:8px;">
-    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
-      <label for="autoMountToolsEnabled" style="font-weight:700;color:#93c5fd;font-size:12px;">🔗 自动挂载 @工具 / MCP 扩展</label>
-      <input type="checkbox" id="autoMountToolsEnabled" />
-    </div>
-    <div id="autoMountToolsWrap">
-      <div class="field" style="margin-bottom:6px;">
-        <label for="autoMountToolsList" style="font-size:11px;color:#cbd5e1;">每轮需要挂载的工具名 (逗号或换行分隔，可带或不带 @)</label>
-        <textarea id="autoMountToolsList" rows="2" style="background:#0f172a;font-size:11px;padding:5px 7px;" placeholder="例如: GitHub MCP Server&#10;或每行一个: Google Drive"></textarea>
+  <div class="content">
+    <!-- ==================== TAB 1: 监控 ==================== -->
+    <div id="pane-monitor" class="tab-pane active">
+      <!-- 死锁告警 -->
+      <div id="remoteDeadlockBox" class="alert-box deadlock">
+        <div id="remoteDeadlockTitle" style="font-size:12px;font-weight:700;color:#fda4af;">🚨 会话死锁熔断</div>
+        <div id="remoteDeadlockDesc" style="font-size:11px;color:#ffe4e6;"></div>
+        <div class="btn-row">
+          <button type="button" id="deadlockMigrateBtn" class="accent" style="flex:1.3;">✨ 一键新开续接</button>
+          <button type="button" id="remoteCopyHandoffBtn" class="primary" style="flex:1;">📋 复制续接单</button>
+          <button type="button" id="remoteClearDeadlockBtn" class="mini-btn">解除</button>
+        </div>
       </div>
-      <div class="field" style="margin-bottom:6px;">
-        <label for="autoMountToolsScope" style="font-size:11px;color:#cbd5e1;">挂载时机</label>
-        <select id="autoMountToolsScope" style="background:#0f172a;padding:5px 7px;font-size:11.5px;">
-          <option value="every_turn">每轮自动挂载 (每次发送前自动附加 @工具)</option>
-          <option value="first_turn_only">仅新会话首轮挂载 (已有对话轮次不重复附加)</option>
-        </select>
+
+      <!-- 高危拦截告警 -->
+      <div id="remoteBlockedBox" class="alert-box blocked">
+        <div id="remoteBlockedTitle" style="font-size:12px;font-weight:700;color:#fca5a5;">🛑 高危工具操作已拦截</div>
+        <div style="font-size:11px;color:#fecaca;">已冻结自动点击与超时刷新，请切回 Gemini 页面手动审查允许或拒绝。</div>
       </div>
-      <div style="display:flex;align-items:center;justify-content:space-between;">
-        <label for="autoMountPrefillManual" style="font-size:11px;color:#cbd5e1;">手动对话时自动预填 @工具到空输入框 (每轮仅填一次)</label>
-        <input type="checkbox" id="autoMountPrefillManual" />
+
+      <!-- 人工核验告警 -->
+      <div id="remoteReviewBox" class="alert-box review">
+        <div id="remoteReviewTitle" style="font-size:12px;font-weight:700;color:#fcd34d;">🔍 待人工核验</div>
+        <div id="remoteReviewExcerpt" style="font-size:11px;color:#fef3c7;background:rgba(11,18,32,0.7);border:1px solid rgba(245,158,11,0.3);border-radius:6px;padding:5px 7px;max-height:76px;overflow-y:auto;white-space:pre-wrap;display:none;"></div>
+        <input type="text" id="remoteReviewNote" placeholder="可选：输入核验说明或打回批注..." />
+        <div class="btn-row">
+          <button type="button" id="remoteApproveBtn" class="success" style="flex:1.2;">✓ 确认继续</button>
+          <button type="button" id="remoteRejectBtn" class="warn" style="flex:1;">✕ 打回重修</button>
+          <button type="button" id="remoteOpenModalBtn" class="mini-btn">🪟 弹窗</button>
+        </div>
       </div>
-      <div class="hint">自动触发 Gemini 原生 <code>@</code> 提及菜单点选对应工具（无菜单时自动回退文本 <code>@工具名</code> 前缀），无需每轮手动输入。</div>
+
+      <!-- 主控与快捷动作 -->
+      <div class="card">
+        <button type="button" id="heroToggleBtn" class="hero-btn">▶ 锁定当前页并启动自动推进</button>
+        <div class="quick-grid">
+          <button type="button" id="stepNowBtn" title="立即评估分支并推进一次">⚡ 推进</button>
+          <button type="button" id="migrateSessionBtn" class="accent" title="一键打开新会话并自动装载续接单与工具">✨ 续接</button>
+          <button type="button" id="copyHandoffBtn" title="复制当前长对话冷启动续接单">📋 摘要</button>
+          <button type="button" id="mountToolsNowBtn" title="立即向输入框挂载已配置的 @工具">@挂载</button>
+        </div>
+      </div>
+
+      <!-- 实时遥测与上下文水位 -->
+      <div class="card">
+        <div class="card-hdr" style="margin-bottom:4px;">
+          <span class="card-title">当前会话遥测</span>
+          <span id="liveNet" style="font-size:11px;color:#4ade80;">--</span>
+        </div>
+        <div id="liveDetail" style="font-size:11.5px;color:#cbd5e1;">请打开 gemini.google.com 标签页</div>
+
+        <div class="token-bar-wrap">
+          <div class="token-bar-hdr">
+            <span>上下文估算水位</span>
+            <strong id="liveTokenText" style="color:#e2e8f0;">0 / 110k Tok</strong>
+          </div>
+          <div class="token-track"><div id="liveTokenFill" class="token-fill"></div></div>
+        </div>
+
+        <div class="live-grid">
+          <div class="live-cell"><span>轮次: </span><strong id="liveCtx">--</strong></div>
+          <div class="live-cell"><span>进度: </span><strong id="liveProg">--</strong></div>
+          <div class="live-cell"><span>上游: </span><strong id="liveUp">--</strong></div>
+          <div class="live-cell"><span>审批: </span><strong id="liveApproval" style="color:#4ade80;">0 次</strong></div>
+        </div>
+        <div id="livePreview" class="live-preview">等待上游回复遥测...</div>
+      </div>
+
+      <!-- 多标签会话监控列表 -->
+      <div class="card">
+        <div class="card-hdr">
+          <span class="card-title">已打开的 Gemini 会话 (<span id="sessionCountBadge">0</span>)</span>
+          <button type="button" id="refreshSessionsBtn" class="mini-btn">刷新</button>
+        </div>
+        <div id="sessionsList" class="session-list">
+          <div class="hint">未检测到打开的 Gemini 标签页</div>
+        </div>
+      </div>
+
+      <!-- 高频开关速控 -->
+      <div class="quick-switches">
+        <label class="q-toggle">
+          <span>🔒 单会话锁定</span>
+          <input type="checkbox" id="lockToSession" />
+        </label>
+        <label class="q-toggle">
+          <span>⚡ 工具自动审批</span>
+          <input type="checkbox" id="autoApproveTools" />
+        </label>
+        <label class="q-toggle">
+          <span>🔍 核验自动暂停</span>
+          <input type="checkbox" id="pauseOnUserVerification" />
+        </label>
+        <label class="q-toggle">
+          <span>🔗 自动挂载 @工具</span>
+          <input type="checkbox" id="autoMountToolsEnabled" />
+        </label>
+      </div>
+    </div>
+
+    <!-- ==================== TAB 2: 推进 ==================== -->
+    <div id="pane-drive" class="tab-pane">
+      <!-- 预设档案管理 -->
+      <div class="card">
+        <div class="card-hdr">
+          <span class="card-title">工程预设档案 (Presets)</span>
+          <div class="btn-row">
+            <button type="button" id="saveCustomPresetBtn" class="mini-btn">存为预设</button>
+            <button type="button" id="deleteCustomPresetBtn" class="mini-btn danger" style="display:none;">删除</button>
+            <button type="button" id="exportPresetBtn" class="mini-btn">导出</button>
+            <button type="button" id="importPresetBtn" class="mini-btn">导入</button>
+            <input type="file" id="importPresetFile" accept=".json" style="display:none;" />
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <select id="presetSelect" style="flex:1;"></select>
+          <button type="button" id="applyPresetBtn" class="accent mini-btn" style="padding:5px 10px;">装载预设</button>
+        </div>
+      </div>
+
+      <!-- 推进模式与指令 -->
+      <div class="card">
+        <div class="segmented">
+          <button type="button" id="modeLoopBtn" class="seg-btn active">🔁 循环督促</button>
+          <button type="button" id="modeQueueBtn" class="seg-btn">📋 多步任务队列</button>
+        </div>
+        <input type="hidden" id="mode" value="loop" />
+
+        <div id="loopField" class="field">
+          <label for="loopPrompt">每轮默认发送话术（未命中分支时）</label>
+          <textarea id="loopPrompt" rows="3"></textarea>
+        </div>
+
+        <div id="queueField" class="field" style="display:none;">
+          <label for="queueText">
+            <span>多步任务队列（用 <code>---</code> 或换行分隔）</span>
+            <button type="button" id="resetQueueIdx" class="mini-btn">重置第1步</button>
+          </label>
+          <div id="queueStepPills" class="step-pills"></div>
+          <textarea id="queueText" rows="5"></textarea>
+          <div class="hint">当前游标：第 <strong id="queueIdxLabel" style="color:#93c5fd;">1</strong> 步（点击上方步骤标签可快速跳转；原地修正不消耗步号）</div>
+        </div>
+
+        <div class="field" style="margin-top:8px;">
+          <label for="stopKeywords">全局完成终止词（命中即优雅停机）</label>
+          <input type="text" id="stopKeywords" placeholder="[TASK_DONE], [全部完成]" />
+        </div>
+      </div>
+
+      <!-- 自动挂载 @工具 -->
+      <div class="card">
+        <div class="card-hdr">
+          <span class="card-title">🔗 自动挂载 @工具 / MCP 扩展</span>
+          <span class="hint" style="margin:0;">顶部监控页可一键启停</span>
+        </div>
+        <div class="field">
+          <label for="autoMountToolsList">工具名称（逗号或换行分隔，可省略 @）</label>
+          <textarea id="autoMountToolsList" rows="2" placeholder="例如: GitHub MCP Server"></textarea>
+        </div>
+        <div class="row2">
+          <div class="field">
+            <label for="autoMountToolsScope">挂载时机</label>
+            <select id="autoMountToolsScope">
+              <option value="every_turn">每轮自动挂载</option>
+              <option value="first_turn_only">仅新会话首轮</option>
+            </select>
+          </div>
+          <div class="field" style="display:flex;align-items:flex-end;">
+            <label class="switch-row" style="width:100%;margin:0;">
+              <span style="font-size:11px;">聚焦空输入框预填</span>
+              <input type="checkbox" id="autoMountPrefillManual" />
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <!-- 长对话维护 -->
+      <div class="card">
+        <div class="card-hdr">
+          <span class="card-title">🧭 长对话防漂移与高水位续接</span>
+        </div>
+
+        <div class="switch-row">
+          <label for="periodicAnchorEnabled">周期性在指令末尾附带工程约束锚点</label>
+          <input type="checkbox" id="periodicAnchorEnabled" />
+        </div>
+        <div id="anchorFields" style="margin-bottom:8px;">
+          <div class="field">
+            <label for="periodicAnchorInterval">每隔 N 步主线指令注入一次</label>
+            <input type="number" id="periodicAnchorInterval" min="1" max="20" />
+          </div>
+          <div class="field">
+            <label for="periodicAnchorText">约束锚点内容</label>
+            <textarea id="periodicAnchorText" rows="2"></textarea>
+          </div>
+        </div>
+
+        <div class="switch-row">
+          <label for="tokenHandoffEnabled">上下文超水位自动要求归档并停机</label>
+          <input type="checkbox" id="tokenHandoffEnabled" />
+        </div>
+        <div id="handoffFields" style="margin-bottom:8px;">
+          <div class="field">
+            <label for="tokenHandoffLimit">触发归档的估算 Token 阈值</label>
+            <input type="number" id="tokenHandoffLimit" min="20000" step="10000" />
+          </div>
+          <div class="field">
+            <label for="tokenHandoffPrompt">归档交接指令模板（支持 {{tokens}}, {{step}}）</label>
+            <textarea id="tokenHandoffPrompt" rows="3"></textarea>
+          </div>
+        </div>
+
+        <div class="switch-row">
+          <label for="handoffAutoSend">点击「一键新开续接」后在新窗口自动发送续接单（关闭则预填供核对）</label>
+          <input type="checkbox" id="handoffAutoSend" />
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== TAB 3: 守护 ==================== -->
+    <div id="pane-guard" class="tab-pane">
+      <!-- 1. 工具自动审批与黑名单 -->
+      <details class="acc" open>
+        <summary>
+          <span>⚡ 工具授权自动审批 & 高危黑名单</span>
+          <span id="approveAccBadge" class="acc-badge">守护中</span>
+        </summary>
+        <div class="acc-body">
+          <div class="field">
+            <label for="autoApprovePriority">点击优先级</label>
+            <select id="autoApprovePriority">
+              <option value="always_first">优先「始终允许」> 允许 > 允许一次</option>
+              <option value="once_first">优先「允许一次」> 允许 > 始终允许</option>
+            </select>
+          </div>
+          <div class="switch-row">
+            <label for="autoApproveWhenPaused">手动聊天时也自动放行安全工具弹窗</label>
+            <input type="checkbox" id="autoApproveWhenPaused" />
+          </div>
+          <div class="switch-row">
+            <label for="autoApproveBlacklistEnabled" style="color:#fca5a5;">🛑 高危操作黑名单拦截（命中停机并告警）</label>
+            <input type="checkbox" id="autoApproveBlacklistEnabled" />
+          </div>
+          <div id="blacklistFieldWrap" class="field">
+            <label for="autoApproveBlacklist">黑名单关键词 / 正则（逗号或换行分隔）</label>
+            <textarea id="autoApproveBlacklist" rows="2" placeholder="delete_file, rm -rf, 删除, 覆盖..."></textarea>
+          </div>
+        </div>
+      </details>
+
+      <!-- 2. 人工核验守护 -->
+      <details class="acc">
+        <summary>
+          <span>🔍 上下文人工核验自动暂停 & 居中弹窗</span>
+          <span id="reviewAccBadge" class="acc-badge">已开启</span>
+        </summary>
+        <div class="acc-body">
+          <div class="switch-row">
+            <label for="reviewModalPopupEnabled">暂停时弹出页面居中核验对话框</label>
+            <input type="checkbox" id="reviewModalPopupEnabled" />
+          </div>
+          <div class="switch-row">
+            <label for="pauseOnImageArtifact">回复包含新渲染图像 / PNG 截图时自动暂停核验</label>
+            <input type="checkbox" id="pauseOnImageArtifact" />
+          </div>
+          <div class="field">
+            <label for="userVerificationKeywords">核验触发词 / 正则（已自动剥离代码块）</label>
+            <textarea id="userVerificationKeywords" rows="3"></textarea>
+          </div>
+        </div>
+      </details>
+
+      <!-- 3. 条件分支路由 -->
+      <details class="acc" open>
+        <summary>
+          <span>🔀 条件分支路由规则</span>
+          <span id="branchAccBadge" class="acc-badge">0 条</span>
+        </summary>
+        <div class="acc-body">
+          <div class="switch-row">
+            <label for="branchingEnabled">启用分作用域条件分支路由</label>
+            <input type="checkbox" id="branchingEnabled" />
+          </div>
+          <div class="row2" style="align-items:end;margin-bottom:6px;">
+            <div class="field" style="margin:0;">
+              <label for="maxConsecutiveBranchHits">单步连续修正上限</label>
+              <input type="number" id="maxConsecutiveBranchHits" min="1" max="15" />
+            </div>
+            <button type="button" id="addRuleBtn" class="primary" style="height:31px;">+ 新增分支规则</button>
+          </div>
+          <div id="rulesContainer" class="rules-box"></div>
+        </div>
+      </details>
+
+      <!-- 4. 规则沙盒 -->
+      <details class="acc">
+        <summary>
+          <span>🧪 分支规则 & 豁免词演练沙盒</span>
+          <span class="acc-badge">调试工具</span>
+        </summary>
+        <div class="acc-body">
+          <textarea id="testSampleInput" rows="3" placeholder="粘贴一段模拟 Gemini 回复（可包含 ``` 代码块），立即测试命中哪条分支规则..."></textarea>
+          <button type="button" id="runTestBtn" class="primary" style="width:100%;margin-top:6px;">运行规则匹配测试</button>
+          <div id="testResultBox" class="tester-out"></div>
+        </div>
+      </details>
+    </div>
+
+    <!-- ==================== TAB 4: 系统 ==================== -->
+    <div id="pane-system" class="tab-pane">
+      <!-- 看门狗情景模式 -->
+      <div class="card">
+        <div class="card-hdr">
+          <span class="card-title">⏱️ 稳定性与超时情景预设</span>
+          <span style="font-size:10.5px;color:#64748b;">一键切换无需手调</span>
+        </div>
+        <div class="profile-grid">
+          <button type="button" class="profile-card" data-profile="balanced">
+            <span class="profile-name">🛡️ 稳健长程</span>
+            <span class="profile-sub">静默3.5s · 工具360s</span>
+          </button>
+          <button type="button" class="profile-card" data-profile="fast">
+            <span class="profile-name">⚡ 极速推进</span>
+            <span class="profile-sub">静默2.2s · 工具180s</span>
+          </button>
+          <button type="button" class="profile-card" data-profile="deep_build">
+            <span class="profile-name">🔧 深度编译</span>
+            <span class="profile-sub">静默4.5s · 工具480s</span>
+          </button>
+        </div>
+
+        <details style="margin-top:4px;">
+          <summary style="cursor:pointer;font-size:11.5px;color:#93c5fd;font-weight:600;user-select:none;">展开高级超时与轮次微调参数</summary>
+          <div class="row2" style="margin-top:8px;">
+            <div class="field">
+              <label for="silenceMs">流静默确认 (ms)</label>
+              <input type="number" id="silenceMs" min="1500" step="500" />
+            </div>
+            <div class="field">
+              <label for="maxReplies">最大推进总轮数</label>
+              <input type="number" id="maxReplies" min="1" max="500" />
+            </div>
+            <div class="field">
+              <label for="stalledSec">常规首包超时 (秒)</label>
+              <input type="number" id="stalledSec" min="20" step="5" />
+            </div>
+            <div class="field">
+              <label for="toolStalledSec">思考/工具超时 (秒)</label>
+              <input type="number" id="toolStalledSec" min="60" step="30" />
+            </div>
+            <div class="field">
+              <label for="compactingStalledSec">压缩上下文保护 (秒)</label>
+              <input type="number" id="compactingStalledSec" min="90" step="30" />
+            </div>
+            <div class="field">
+              <label for="maxDeadlockStrikes">死锁熔断阈值 (次)</label>
+              <input type="number" id="maxDeadlockStrikes" min="1" max="5" />
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <!-- 舒适推进与防休眠 -->
+      <div class="card">
+        <div class="card-hdr">
+          <span class="card-title">✨ 舒适体验与防休眠保护</span>
+        </div>
+        <div class="switch-row">
+          <label for="userTypingGuardEnabled">⌨️ 防抢输入保护（手动输入草稿时礼貌暂停推进）</label>
+          <input type="checkbox" id="userTypingGuardEnabled" />
+        </div>
+        <div class="switch-row">
+          <label for="audioKeepAlive">🔇 静音 WebAudio 强力防后台标签页休眠</label>
+          <input type="checkbox" id="audioKeepAlive" />
+        </div>
+        <div class="switch-row">
+          <label for="autoReloadOnStall">🔄 真实失活/假死时自动网络探测并安全刷新续接</label>
+          <input type="checkbox" id="autoReloadOnStall" />
+        </div>
+        <div class="switch-row">
+          <label for="notifyOnEvents">🔔 核验挂起 / 高危拦截 / 自愈时发送桌面通知</label>
+          <input type="checkbox" id="notifyOnEvents" />
+        </div>
+        <div class="switch-row">
+          <label for="soundAlertEnabled">🎵 进入人工核验时播放轻柔提示音</label>
+          <input type="checkbox" id="soundAlertEnabled" />
+        </div>
+      </div>
+
+      <!-- GitHub 直接自更新 & 规则热同步 -->
+      <div class="card">
+        <div class="card-hdr">
+          <span class="card-title">🐙 GitHub 直连自更新（免 git pull）</span>
+          <span id="sysUpdateBadge" class="acc-badge">v2.0.0</span>
+        </div>
+        <div id="sysUpdateSummary" class="hint" style="margin:0 0 8px;color:#cbd5e1;">
+          支持直接从 GitHub 一键原地更新本地插件并自动重载，以及热同步 Gemini DOM 选择器。
+        </div>
+        <div class="btn-row" style="margin-bottom:8px;">
+          <button type="button" id="openUpdaterBtn" class="success" style="flex:1.5;">🚀 打开 GitHub 自更新中心</button>
+          <button type="button" id="checkUpdateBtn" style="flex:1;">🔄 检查更新</button>
+          <button type="button" id="syncRulesBtn" class="primary" style="flex:1;">⚡ 热同步规则</button>
+        </div>
+        <div class="switch-row">
+          <label for="githubAutoCheckUpdate">后台定期自动检测 GitHub 新版本</label>
+          <input type="checkbox" id="githubAutoCheckUpdate" />
+        </div>
+        <div class="switch-row">
+          <label for="githubAutoSyncRules">后台自动热同步 GitHub 最新选择器规则</label>
+          <input type="checkbox" id="githubAutoSyncRules" />
+        </div>
+      </div>
+
+      <!-- 维护与诊断 -->
+      <div class="card">
+        <div class="btn-row">
+          <button type="button" id="resetCountersBtn" style="flex:1;">↻ 重置当前计数</button>
+          <button type="button" id="exportBtn" style="flex:1;">📥 导出运行日志</button>
+        </div>
+        <div class="hint" style="margin-top:6px;">
+          快捷键：<code>Alt+Shift+G</code> 一键启停推进 · <code>Alt+Shift+H</code> 折叠/展开页内 HUD
+        </div>
+      </div>
     </div>
   </div>
 
-  <!-- 工程专案预设档案切换 -->
-  <div class="preset-bar">
-    <label for="presetSelect" style="font-size:11px;font-weight:700;color:#93c5fd;display:flex;justify-content:space-between;">
-      <span>工程专案预设档案 (Profile Presets)</span>
-      <span id="presetBadge" style="color:#64748b;font-weight:400;">一键装载队列+铁律+黑名单</span>
-    </label>
-    <div class="preset-row">
-      <select id="presetSelect" style="flex:1;padding:5px 7px;font-size:11.5px;background:#0f172a;"></select>
-      <button type="button" id="applyPresetBtn" class="mini-btn accent">装载预设</button>
-      <button type="button" id="exportPresetBtn" class="mini-btn" title="导出当前配置为 JSON">导出</button>
-      <button type="button" id="importPresetBtn" class="mini-btn" title="从 JSON 导入预设配置">导入</button>
-      <input type="file" id="importPresetFile" accept=".json" style="display:none;" />
-    </div>
-  </div>
-
-  <div class="switch-row">
-    <label for="enabled" style="font-weight:700;color:#f8fafc;">启用持续推进与失活自愈</label>
-    <input type="checkbox" id="enabled" />
-  </div>
-  <div class="switch-row">
-    <label for="lockToSession">单会话隔离锁定 (多开其他窗口仅只读观测不串台)</label>
-    <input type="checkbox" id="lockToSession" />
-  </div>
-
-  <div class="section-hdr">
-    <span class="section-title">主线推进策略</span>
-  </div>
-  <div class="field">
-    <label for="mode">主线模式</label>
-    <select id="mode">
-      <option value="loop">固定指令循环督促 (Loop)</option>
-      <option value="queue">多步任务队列逐条推进 (Step Queue)</option>
-    </select>
-  </div>
-
-  <div class="field" id="loopField">
-    <label for="loopPrompt">默认循环应答话术 (未命中分支时发送)</label>
-    <textarea id="loopPrompt" rows="2"></textarea>
-  </div>
-
-  <div class="field" id="queueField" style="display:none;">
-    <label for="queueText">
-      <span>多步任务队列 (用 --- 或换行分隔)</span>
-      <button type="button" id="resetQueueIdx" class="link-btn">重置到第1步</button>
-    </label>
-    <textarea id="queueText" rows="5"></textarea>
-    <div class="hint">当前队列游标索引：<strong id="queueIdxLabel" style="color:#93c5fd;">0</strong>（原地修正与人工打回均不消耗步号）</div>
-  </div>
-
-  <!-- 条件分支动态路由与检查点引擎 -->
-  <div class="section-hdr">
-    <span class="section-title">条件分支路由 (支持作用域与负向豁免词)</span>
-    <button type="button" id="addRuleBtn" class="link-btn">+ 新增规则</button>
-  </div>
-
-  <div class="switch-row">
-    <label for="branchingEnabled">启用分作用域条件分支路由</label>
-    <input type="checkbox" id="branchingEnabled" />
-  </div>
-  <div class="switch-row">
-    <label for="pauseOnUserVerification" style="color:#fde68a;font-weight:600;">🔍 上下文提示用户核验/确认时自动暂停并弹窗</label>
-    <input type="checkbox" id="pauseOnUserVerification" />
-  </div>
-  <div id="userVerificationWrap" style="margin-bottom:8px;padding:7px 8px;border-radius:8px;background:rgba(120,53,15,0.22);border:1px solid rgba(245,158,11,0.35);">
-    <div class="switch-row" style="margin-bottom:6px;background:transparent;border:none;padding:0;">
-      <label for="reviewModalPopupEnabled" style="font-size:11px;color:#fef3c7;">暂停时自动弹出页面居中核验提示框</label>
-      <input type="checkbox" id="reviewModalPopupEnabled" />
-    </div>
-    <div class="field" style="margin-bottom:0;">
-      <label for="userVerificationKeywords" style="font-size:11px;color:#fcd34d;">核验触发词 / 正则 (逗号或换行分隔)</label>
-      <textarea id="userVerificationKeywords" rows="2" style="background:#0f172a;font-size:11px;padding:5px 7px;" placeholder="请核验, 请确认, 请肉眼核验, [WAIT_REVIEW], please verify..."></textarea>
-      <div class="hint">自动扫描模型回复末尾正文（已剥离代码块），命中即暂停推进并弹窗等待你处理确认。</div>
-    </div>
-  </div>
-  <div class="switch-row">
-    <label for="pauseOnImageArtifact">检测到回复含新渲染图像/PNG截图时自动挂起核验</label>
-    <input type="checkbox" id="pauseOnImageArtifact" />
-  </div>
-
-  <div class="field">
-    <label for="maxConsecutiveBranchHits">
-      <span>单步连续原地修正上限 (防死循环)</span>
-      <span style="color:#64748b;font-weight:400;">超限自动暂停告警</span>
-    </label>
-    <input type="number" id="maxConsecutiveBranchHits" min="1" max="15" />
-  </div>
-
-  <div id="rulesContainer" class="rules-box"></div>
-
-  <div class="tester-box">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
-      <span style="font-size:11px;font-weight:600;color:#93c5fd;">作用域 & 豁免词演练沙盒</span>
-      <button type="button" id="runTestBtn" class="mini-btn">测试匹配结果</button>
-    </div>
-    <textarea id="testSampleInput" rows="2" placeholder="粘贴含 ```cpp 代码块或排错汇报的样本（测试 strip_code 剥离代码与 Build succeeded 豁免效果）..."></textarea>
-    <div id="testResultBox" class="tester-out"></div>
-  </div>
-
-  <!-- 铁律周期锚点与高 Token 自动归档交接 -->
-  <div class="section-hdr">
-    <span class="section-title">长程铁律锚点 & 高水位自动归档</span>
-  </div>
-  <div class="switch-row">
-    <label for="periodicAnchorEnabled">周期性在主线指令末尾附带工程铁律锚点</label>
-    <input type="checkbox" id="periodicAnchorEnabled" />
-  </div>
-  <div id="anchorFields">
-    <div class="field">
-      <label for="periodicAnchorInterval">每隔 N 步主线指令注入一次锚点</label>
-      <input type="number" id="periodicAnchorInterval" min="1" max="20" />
-    </div>
-    <div class="field">
-      <label for="periodicAnchorText">工程铁律锚点文本</label>
-      <textarea id="periodicAnchorText" rows="2"></textarea>
-    </div>
-  </div>
-
-  <div class="switch-row">
-    <label for="tokenHandoffEnabled">上下文 Token 超水位时自动归档 AGENTS.md 并停机</label>
-    <input type="checkbox" id="tokenHandoffEnabled" />
-  </div>
-  <div id="handoffFields">
-    <div class="field">
-      <label for="tokenHandoffLimit">触发归档交接的估算 Token 水位阈值</label>
-      <input type="number" id="tokenHandoffLimit" min="20000" step="10000" />
-    </div>
-    <div class="field">
-      <label for="tokenHandoffPrompt">阶段归档交接指令模板 (支持 {{tokens}}, {{step}})</label>
-      <textarea id="tokenHandoffPrompt" rows="3"></textarea>
-    </div>
-  </div>
-
-  <div class="field">
-    <label for="stopKeywords">全局完成终止标志词 (命中即停机)</label>
-    <input type="text" id="stopKeywords" placeholder="例如: [M0_DONE], [TASK_DONE], 全部完成" />
-  </div>
-
-  <!-- 分级看门狗与防休眠参数 -->
-  <div class="section-hdr">
-    <span class="section-title">分级超时看门狗 & 防休眠参数</span>
-  </div>
-  <div class="row2">
-    <div class="field">
-      <label for="silenceMs">流静默确认 (ms)</label>
-      <input type="number" id="silenceMs" min="1500" step="500" />
-    </div>
-    <div class="field">
-      <label for="maxReplies">最大推进总轮数</label>
-      <input type="number" id="maxReplies" min="1" max="500" />
-    </div>
-    <div class="field">
-      <label for="stalledSec">常规首包失活阈值 (秒)</label>
-      <input type="number" id="stalledSec" min="20" step="5" />
-    </div>
-    <div class="field">
-      <label for="toolStalledSec">思考/工具编译超时 (秒)</label>
-      <input type="number" id="toolStalledSec" min="60" step="30" />
-    </div>
-    <div class="field">
-      <label for="compactingStalledSec">上下文压缩保护 (秒)</label>
-      <input type="number" id="compactingStalledSec" min="90" step="30" />
-    </div>
-    <div class="field">
-      <label for="maxDeadlockStrikes">零进展死锁熔断 (次)</label>
-      <input type="number" id="maxDeadlockStrikes" min="1" max="5" step="1" />
-    </div>
-  </div>
-
-  <div class="switch-row">
-    <label for="audioKeepAlive">静音 WebAudio 强力防后台休眠</label>
-    <input type="checkbox" id="audioKeepAlive" />
-  </div>
-  <div class="switch-row">
-    <label for="autoReloadOnStall">失活/假死时自动安全刷新并无缝续接</label>
-    <input type="checkbox" id="autoReloadOnStall" />
-  </div>
-  <div class="switch-row">
-    <label for="notifyOnEvents">核验挂起/工具授权/自愈时发送系统桌面通知</label>
-    <input type="checkbox" id="notifyOnEvents" />
-  </div>
-
-  <div class="btn-row">
-    <button id="saveBtn" class="primary">保存全部配置</button>
-    <button id="stepNowBtn">立即推进一次</button>
-    <button id="exportBtn">导出日志</button>
-  </div>
   <div id="toast"></div>
 
   <script src="presets.js"></script>

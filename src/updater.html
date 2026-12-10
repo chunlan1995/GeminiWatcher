@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>GeminiWatcher · GitHub 自更新中心</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 20px 48px;
+      background: radial-gradient(circle at top right, #172554 0%, #0f172a 48%, #020617 100%);
+      color: #e2e8f0;
+      font-family: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+      font-size: 13.5px;
+      min-height: 100vh;
+    }
+    .wrap {
+      max-width: 780px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand img {
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      box-shadow: 0 6px 20px rgba(56, 189, 248, 0.25);
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 800;
+      color: #f8fafc;
+    }
+    .brand p {
+      margin: 2px 0 0;
+      font-size: 12.5px;
+      color: #94a3b8;
+    }
+    .badge {
+      padding: 4px 12px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      background: #1e293b;
+      border: 1px solid #334155;
+      color: #cbd5e1;
+      white-space: nowrap;
+    }
+    .badge.ok { background: rgba(21, 128, 61, 0.28); border-color: #22c55e; color: #86efac; }
+    .badge.new { background: rgba(37, 99, 235, 0.35); border-color: #60a5fa; color: #bfdbfe; }
+    .badge.warn { background: rgba(180, 83, 9, 0.35); border-color: #f59e0b; color: #fde68a; }
+
+    .card {
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      border-radius: 14px;
+      padding: 18px 20px;
+      backdrop-filter: blur(10px);
+    }
+    .card.highlight {
+      border-color: rgba(56, 189, 248, 0.5);
+      box-shadow: 0 12px 32px rgba(2, 6, 23, 0.55);
+    }
+    .card-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .card-title {
+      font-size: 15px;
+      font-weight: 700;
+      color: #f8fafc;
+      margin: 0;
+    }
+    .ver-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .stat {
+      background: rgba(30, 41, 59, 0.72);
+      border: 1px solid rgba(148, 163, 184, 0.16);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    .stat-label { font-size: 11px; color: #94a3b8; margin-bottom: 4px; }
+    .stat-val { font-size: 15px; font-weight: 700; color: #f8fafc; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+    .notes-box {
+      background: rgba(2, 6, 23, 0.65);
+      border: 1px solid rgba(148, 163, 184, 0.18);
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-size: 12.5px;
+      color: #cbd5e1;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      max-height: 180px;
+      overflow-y: auto;
+      margin-bottom: 14px;
+      display: none;
+    }
+
+    .dir-pill {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(30, 41, 59, 0.6);
+      border: 1px dashed rgba(148, 163, 184, 0.35);
+      margin-bottom: 12px;
+      font-size: 12.5px;
+    }
+
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }
+    button, a.btn-link {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 9px 16px;
+      border-radius: 9px;
+      border: 1px solid #334155;
+      background: #1e293b;
+      color: #e2e8f0;
+      font-weight: 600;
+      font-size: 13px;
+      cursor: pointer;
+      text-decoration: none;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    button:hover, a.btn-link:hover { background: #334155; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
+    button.primary:hover { background: #1d4ed8; }
+    button.success { background: #15803d; border-color: #22c55e; color: #fff; }
+    button.success:hover { background: #16a34a; }
+    button.ghost { background: transparent; color: #94a3b8; }
+    button.ghost:hover { background: rgba(148, 163, 184, 0.14); color: #f8fafc; }
+
+    .progress-wrap {
+      margin-top: 12px;
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .progress-bar {
+      height: 7px;
+      background: #1e293b;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #38bdf8, #22c55e);
+      transition: width 0.2s ease;
+    }
+    .log-box {
+      background: #020617;
+      border: 1px solid #1e293b;
+      border-radius: 9px;
+      padding: 10px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      line-height: 1.5;
+      max-height: 210px;
+      overflow-y: auto;
+      color: #94a3b8;
+      white-space: pre-wrap;
+    }
+    .hint {
+      font-size: 12px;
+      color: #94a3b8;
+      line-height: 1.5;
+      margin: 8px 0 0;
+    }
+    .row2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+    label.fld {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 12px;
+      color: #cbd5e1;
+      font-weight: 600;
+    }
+    input[type="text"], input[type="password"] {
+      width: 100%;
+      background: #0f172a;
+      color: #f8fafc;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 13px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    details summary {
+      cursor: pointer;
+      font-weight: 700;
+      color: #93c5fd;
+      user-select: none;
+    }
+    #toast {
+      position: fixed;
+      right: 22px;
+      bottom: 22px;
+      padding: 10px 16px;
+      border-radius: 10px;
+      background: #1e293b;
+      border: 1px solid #38bdf8;
+      color: #f8fafc;
+      font-weight: 600;
+      font-size: 12.5px;
+      box-shadow: 0 12px 30px rgba(0,0,0,0.5);
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hdr">
+      <div class="brand">
+        <img src="../icons/icon128.png" alt="GeminiWatcher" />
+        <div>
+          <h1>GeminiWatcher · GitHub 自更新中心</h1>
+          <p>直接从 GitHub 原地同步最新版本并自动重载扩展，彻底告别手动 git pull</p>
+        </div>
+      </div>
+      <span id="updateStatusBadge" class="badge">检测中...</span>
+    </div>
+
+    <!-- 版本概览 -->
+    <div class="card highlight">
+      <div class="card-hdr">
+        <h2 class="card-title">版本状态与一键原地更新</h2>
+        <button id="checkNowBtn" type="button">🔄 立即检查 GitHub 更新</button>
+      </div>
+
+      <div class="ver-grid">
+        <div class="stat">
+          <div class="stat-label">当前已安装版本</div>
+          <div id="curVersionVal" class="stat-val">--</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">GitHub 最新版本</div>
+          <div id="remoteVersionVal" class="stat-val">--</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">上次检查时间</div>
+          <div id="lastCheckedVal" class="stat-val" style="font-size:12.5px;">--</div>
+        </div>
+      </div>
+
+      <div id="releaseNotesBox" class="notes-box"></div>
+
+      <div class="dir-pill">
+        <div>
+          <strong style="color:#f8fafc;">本地扩展目录绑定：</strong>
+          <span id="boundDirLabel" style="color:#94a3b8;">尚未绑定（首次更新选择一次扩展目录，后续一键原地更新）</span>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button id="pickDirBtn" type="button">📁 选择目录</button>
+          <button id="clearDirBtn" type="button" class="ghost" style="display:none;">解绑</button>
+        </div>
+      </div>
+
+      <div class="btn-row">
+        <button id="selfUpdateBtn" type="button" class="success">🚀 从 GitHub 一键原地更新并重载</button>
+        <a id="downloadZipLink" class="btn-link" target="_blank" rel="noopener noreferrer">📦 下载最新 ZIP 包</a>
+        <a id="downloadCrxLink" class="btn-link" target="_blank" rel="noopener noreferrer" style="display:none;">🧩 下载 CRX 包</a>
+        <a id="openReleaseLink" class="btn-link" target="_blank" rel="noopener noreferrer">🔗 查看 GitHub 仓库</a>
+      </div>
+
+      <p class="hint">
+        工作原理：首次更新时选择你加载扩展的本地目录（系统会自动校验目录内 <code>manifest.json</code> 防止选错），插件将自动从 GitHub 原子拉取最新文件并校验完整性后原地写入，最后自动调用 <code>chrome.runtime.reload()</code> 完成无缝升级，全程无需安装 Git 或执行 <code>git pull</code>。
+      </p>
+
+      <div id="progressWrap" class="progress-wrap">
+        <div class="progress-bar"><div id="progressFill" class="progress-fill"></div></div>
+        <div id="updateLogBox" class="log-box"></div>
+      </div>
+    </div>
+
+    <!-- 云端热更新选择器与规则 -->
+    <div class="card">
+      <div class="card-hdr">
+        <h2 class="card-title">⚡ 云端选择器与规则热同步（免重载即时生效）</h2>
+        <button id="syncRulesBtn" type="button" class="primary">立即同步云端规则</button>
+      </div>
+      <div id="rulesSyncInfo" style="font-size:12.5px;color:#cbd5e1;">
+        当 Gemini 网页版改版导致按钮/输入框/压缩提示选择器变化时，插件可直接从 GitHub 拉取最新 <code>config/remote-rules.json</code> 纯数据配置并立刻生效。
+      </div>
+      <p id="rulesSyncMeta" class="hint">尚未同步过云端规则（当前使用内置基线）</p>
+    </div>
+
+    <!-- 高级 GitHub 源设置 -->
+    <div class="card">
+      <details>
+        <summary>⚙️ 高级更新源配置（Fork 仓库 / 自定义分支 / 可选 Token）</summary>
+        <div style="margin-top:14px;display:flex;flex-direction:column;gap:12px;">
+          <div class="row2">
+            <label class="fld">
+              GitHub 仓库 (owner/repo)
+              <input id="repoInput" type="text" placeholder="chunlan1995/GeminiWatcher" />
+            </label>
+            <label class="fld">
+              目标分支 (branch)
+              <input id="branchInput" type="text" placeholder="main" />
+            </label>
+          </div>
+          <label class="fld">
+            可选 GitHub Personal Access Token（仅私有 Fork 或 API 限流时需要，明文仅保存在本地）
+            <input id="tokenInput" type="password" placeholder="留空即可（公开仓库无需填写）" />
+          </label>
+          <div class="btn-row">
+            <button id="saveSourceBtn" type="button" class="primary">保存更新源配置</button>
+            <button id="resetSourceBtn" type="button" class="ghost">恢复默认官方源</button>
+          </div>
+        </div>
+      </details>
+    </div>
+  </div>
+
+  <div id="toast"></div>
+
+  <script src="presets.js"></script>
+  <script src="updater.js"></script>
+</body>
+</html>

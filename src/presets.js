@@ -1,8 +1,16 @@
 /**
- * GeminiWatcher v1.2.4 Shared Presets, Priority Auto-Approval Classifier, Blacklist Guard, User Verification Guard & Scoped Branching Engine
- * 同时供 Service Worker (background.js)、Content Script (content.js) 与控制台 (popup.js) 复用。
+ * GeminiWatcher v2.0.0 Shared Presets, Watchdog Profiles, Remote Rules Merger,
+ * Approval Classifier, Blacklist Guard, Verification Guard, Scoped Branching & Handoff Builder
+ * 同时供 Service Worker (background.js)、Content Script (content.js)、控制台 (popup.js) 与自更新中心 (updater.js) 复用。
  */
 (() => {
+  const EXTENSION_VERSION = "2.0.0";
+
+  const GITHUB_DEFAULTS = {
+    repo: "chunlan1995/GeminiWatcher",
+    branch: "main"
+  };
+
   const DEFAULT_APPROVAL_BLACKLIST_GENERAL =
     "delete_file, rm -rf, rmdir, del /f, Remove-Item, format , drop table, truncate , git push --force, git reset --hard, git clean -fd, 删除, 覆盖, 清空, 格式化";
 
@@ -14,6 +22,128 @@
 
   const DEFAULT_USER_VERIFICATION_EXCLUDE =
     "无需人工确认, 无需你确认, 无需您确认, 无需用户确认, 无需二次确认, 无需等待确认, 已自动核验通过, no confirmation needed, without waiting for confirmation";
+
+  const WATCHDOG_PROFILES = {
+    balanced: {
+      id: "balanced",
+      name: "稳健长程",
+      desc: "推荐日常使用：流畅节奏，兼顾防误刷新与及时自愈",
+      silenceMs: 3500,
+      stalledSec: 75,
+      toolStalledSec: 360,
+      compactingStalledSec: 240,
+      maxDeadlockStrikes: 2,
+      reloadCooldownSec: 25,
+      hardFreezeSec: 45
+    },
+    fast: {
+      id: "fast",
+      name: "极速推进",
+      desc: "适合轻量文本/快速问答：更短静默确认，快速衔接下一轮",
+      silenceMs: 2200,
+      stalledSec: 50,
+      toolStalledSec: 180,
+      compactingStalledSec: 180,
+      maxDeadlockStrikes: 2,
+      reloadCooldownSec: 20,
+      hardFreezeSec: 35
+    },
+    deep_build: {
+      id: "deep_build",
+      name: "深度编译 / MCP",
+      desc: "适合 C++/Rust 编译、深度思考与长耗时工具：超宽容超时保护",
+      silenceMs: 4500,
+      stalledSec: 110,
+      toolStalledSec: 480,
+      compactingStalledSec: 300,
+      maxDeadlockStrikes: 2,
+      reloadCooldownSec: 30,
+      hardFreezeSec: 60
+    }
+  };
+
+  const DEFAULT_REMOTE_RULES = {
+    schemaVersion: 1,
+    updatedAt: "2026-12-10T00:00:00Z",
+    selectors: {
+      editor: [
+        'rich-textarea div.ql-editor[contenteditable="true"]',
+        'rich-textarea div[contenteditable="true"]',
+        'div[role="textbox"][contenteditable="true"]',
+        'div.ql-editor[contenteditable="true"]'
+      ],
+      sendButton: [
+        "button.send-button",
+        'button[aria-label*="Send" i]:not([aria-label*="Stop" i])',
+        'button[aria-label*="Submit" i]:not([aria-label*="Stop" i])',
+        'button[aria-label*="发送"]:not([aria-label*="停止"])',
+        'button[aria-label*="傳送"]:not([aria-label*="停止"])',
+        'button[data-test-id="send-button"]'
+      ],
+      stopButton: [
+        'button[aria-label*="Stop" i]',
+        'button[aria-label*="停止"]',
+        "button.stop",
+        'button[data-test-id="stop-button"]'
+      ],
+      userQuery: [
+        "user-query",
+        ".user-query-container",
+        '[data-test-id="user-query"]'
+      ],
+      modelResponse: [
+        "model-response",
+        ".response-container",
+        "message-content"
+      ],
+      thoughts: [
+        "model-thoughts",
+        "thought-view",
+        "thinking-process",
+        '[data-test-id*="thought" i]',
+        ".thought-container",
+        ".thoughts-container"
+      ],
+      spinners: [
+        "mat-spinner",
+        "mat-progress-spinner",
+        "mat-progress-bar",
+        '[role="progressbar"]',
+        ".tool-call-in-progress"
+      ],
+      retryButton: [
+        'button[aria-label*="Retry" i]',
+        'button[aria-label*="Try again" i]',
+        'button[aria-label*="Regenerate" i]',
+        'button[aria-label*="重试"]',
+        'button[aria-label*="重試"]',
+        'button[aria-label*="重新生成"]'
+      ],
+      compaction: [
+        "mat-snack-bar-container",
+        "simple-snack-bar",
+        '[role="status"]',
+        '[aria-live="polite"]',
+        '[aria-live="assertive"]',
+        '[data-test-id*="compact" i]',
+        '[class*="compact" i]',
+        '[class*="summariz" i]',
+        "model-thoughts",
+        "thought-view",
+        ".thought-container"
+      ],
+      errorBanner: [
+        "mat-snack-bar-container",
+        "simple-snack-bar",
+        ".error-banner",
+        '[role="alert"]'
+      ]
+    },
+    extraCompactionKeywords: [],
+    extraErrorBannerKeywords: [],
+    extraVerificationKeywords: [],
+    extraVerificationExclude: []
+  };
 
   const GENERAL_BRANCH_RULES = [
     {
@@ -173,8 +303,9 @@
       tokenHandoffPrompt:
         "当前会话上下文已接近长程阈值（约 {{tokens}} Tokens）。请暂停新功能展开，立即汇总已完成模块、当前构建状态、未决问题与下一步精确入口（当前队列第 {{step}} 步），生成一份可直接复制到新窗口冷启动的交接摘要。",
       stopKeywords: "[TASK_DONE], [全部完成]",
+      watchdogProfile: "balanced",
       stalledSec: 75,
-      toolStalledSec: 300,
+      toolStalledSec: 360,
       autoApproveTools: true,
       autoApprovePriority: "always_first",
       autoApproveWhenPaused: true,
@@ -209,8 +340,9 @@
       tokenHandoffPrompt:
         "【上下文高水位自动归档交接（当前约 {{tokens}} Tokens，处于队列第 {{step}} 步）】\n请立即暂停开启新改动，执行阶段归档：\n1. 将当前 M0 已清理的代码模块、Windows x64 构建状态、SDL2 渲染基线与 Kinoko 真服握手进展精确同步写入 `AGENTS.md`；\n2. 在回复中输出一份精简的新会话冷启动交接单（含已完成项、当前未决阻塞点、下一窗口首条执行指令），以便新开纯净窗口无缝续接。",
       stopKeywords: "[M0_DONE], [TASK_DONE], [全部完成]",
-      stalledSec: 75,
-      toolStalledSec: 420,
+      watchdogProfile: "deep_build",
+      stalledSec: 110,
+      toolStalledSec: 480,
       autoApproveTools: true,
       autoApprovePriority: "always_first",
       autoApproveWhenPaused: true,
@@ -239,7 +371,7 @@
     userVerificationKeywords: DEFAULT_USER_VERIFICATION_KEYWORDS,
     autoMountToolsEnabled: false,
     autoMountToolsList: "",
-    autoMountToolsScope: "every_turn", // "every_turn" | "first_turn_only"
+    autoMountToolsScope: "every_turn",
     autoMountPrefillManual: true,
     periodicAnchorEnabled: false,
     periodicAnchorInterval: 3,
@@ -247,7 +379,9 @@
     tokenHandoffEnabled: false,
     tokenHandoffLimit: 110000,
     tokenHandoffPrompt: BUILTIN_PRESETS.gms_v95_m0.tokenHandoffPrompt,
+    handoffAutoSend: false,
     stopKeywords: "[TASK_DONE], [全部完成]",
+    watchdogProfile: "balanced",
     silenceMs: 3500,
     maxReplies: 25,
     stalledSec: 75,
@@ -256,26 +390,254 @@
     maxDeadlockStrikes: 2,
     reloadCooldownSec: 25,
     autoApproveTools: true,
-    autoApprovePriority: "always_first", // "always_first" | "once_first"
+    autoApprovePriority: "always_first",
     autoApproveWhenPaused: true,
     autoApproveBlacklistEnabled: true,
     autoApproveBlacklist: DEFAULT_APPROVAL_BLACKLIST_GENERAL,
-    migratedV121AutoApprove: true,
-    migratedV122Blacklist: true,
-    migratedV123DeadlockCompaction: true,
-    migratedV124UserReviewModal: true,
+    userTypingGuardEnabled: true,
+    soundAlertEnabled: true,
+    githubRepo: GITHUB_DEFAULTS.repo,
+    githubBranch: GITHUB_DEFAULTS.branch,
+    githubAutoCheckUpdate: true,
+    githubAutoSyncRules: true,
     hardFreezeSec: 45,
     retryBeforeReload: 1,
     maxReloads: 5,
     audioKeepAlive: true,
     autoReloadOnStall: true,
-    notifyOnEvents: true
+    notifyOnEvents: true,
+    migratedV121AutoApprove: true,
+    migratedV122Blacklist: true,
+    migratedV123DeadlockCompaction: true,
+    migratedV124UserReviewModal: true,
+    migratedV200Core: true
   };
 
   /**
+   * 统一配置迁移器（供 background.js 与 content.js 共享，避免逻辑漂移）
+   */
+  function migrateConfig(rawSaved) {
+    const existing = rawSaved && typeof rawSaved === "object" ? rawSaved : {};
+    const merged = { ...DEFAULT_CONFIG, ...existing };
+    const patch = {};
+
+    if (!Array.isArray(merged.branchRules)) {
+      merged.branchRules = GENERAL_BRANCH_RULES;
+      patch.branchRules = GENERAL_BRANCH_RULES;
+    }
+    if (!Array.isArray(merged.customPresets)) {
+      merged.customPresets = [];
+      patch.customPresets = [];
+    }
+
+    if (!existing.migratedV121AutoApprove) {
+      merged.autoApproveTools = true;
+      merged.autoApprovePriority = "always_first";
+      merged.autoApproveWhenPaused = true;
+      merged.migratedV121AutoApprove = true;
+      Object.assign(patch, {
+        autoApproveTools: true,
+        autoApprovePriority: "always_first",
+        autoApproveWhenPaused: true,
+        migratedV121AutoApprove: true
+      });
+    }
+
+    if (!existing.migratedV122Blacklist) {
+      merged.autoApproveBlacklistEnabled = true;
+      if (
+        !merged.autoApproveBlacklist ||
+        !String(merged.autoApproveBlacklist).trim()
+      ) {
+        merged.autoApproveBlacklist =
+          merged.activePresetId === "gms_v95_m0"
+            ? DEFAULT_APPROVAL_BLACKLIST_M0
+            : DEFAULT_APPROVAL_BLACKLIST_GENERAL;
+      }
+      merged.migratedV122Blacklist = true;
+      Object.assign(patch, {
+        autoApproveBlacklistEnabled: merged.autoApproveBlacklistEnabled,
+        autoApproveBlacklist: merged.autoApproveBlacklist,
+        migratedV122Blacklist: true
+      });
+    }
+
+    if (!existing.migratedV123DeadlockCompaction) {
+      if (!merged.compactingStalledSec) merged.compactingStalledSec = 240;
+      if (!merged.maxDeadlockStrikes) merged.maxDeadlockStrikes = 2;
+      if (!merged.reloadCooldownSec) merged.reloadCooldownSec = 25;
+      merged.migratedV123DeadlockCompaction = true;
+      Object.assign(patch, {
+        compactingStalledSec: merged.compactingStalledSec,
+        maxDeadlockStrikes: merged.maxDeadlockStrikes,
+        reloadCooldownSec: merged.reloadCooldownSec,
+        migratedV123DeadlockCompaction: true
+      });
+    }
+
+    if (!existing.migratedV124UserReviewModal) {
+      if (typeof merged.pauseOnUserVerification !== "boolean") {
+        merged.pauseOnUserVerification = true;
+      }
+      if (typeof merged.reviewModalPopupEnabled !== "boolean") {
+        merged.reviewModalPopupEnabled = true;
+      }
+      if (
+        !merged.userVerificationKeywords ||
+        !String(merged.userVerificationKeywords).trim()
+      ) {
+        merged.userVerificationKeywords = DEFAULT_USER_VERIFICATION_KEYWORDS;
+      }
+      if (typeof merged.autoMountToolsEnabled !== "boolean") {
+        merged.autoMountToolsEnabled = false;
+      }
+      if (typeof merged.autoMountToolsList !== "string") {
+        merged.autoMountToolsList = "";
+      }
+      if (!merged.autoMountToolsScope) {
+        merged.autoMountToolsScope = "every_turn";
+      }
+      if (typeof merged.autoMountPrefillManual !== "boolean") {
+        merged.autoMountPrefillManual = true;
+      }
+      merged.migratedV124UserReviewModal = true;
+      Object.assign(patch, {
+        pauseOnUserVerification: merged.pauseOnUserVerification,
+        reviewModalPopupEnabled: merged.reviewModalPopupEnabled,
+        userVerificationKeywords: merged.userVerificationKeywords,
+        autoMountToolsEnabled: merged.autoMountToolsEnabled,
+        autoMountToolsList: merged.autoMountToolsList,
+        autoMountToolsScope: merged.autoMountToolsScope,
+        autoMountPrefillManual: merged.autoMountPrefillManual,
+        migratedV124UserReviewModal: true
+      });
+    }
+
+    if (!existing.migratedV200Core) {
+      if (typeof merged.userTypingGuardEnabled !== "boolean") {
+        merged.userTypingGuardEnabled = true;
+      }
+      if (typeof merged.soundAlertEnabled !== "boolean") {
+        merged.soundAlertEnabled = true;
+      }
+      if (typeof merged.handoffAutoSend !== "boolean") {
+        merged.handoffAutoSend = false;
+      }
+      if (!merged.watchdogProfile) {
+        merged.watchdogProfile = "balanced";
+      }
+      if (!merged.githubRepo || !String(merged.githubRepo).trim()) {
+        merged.githubRepo = GITHUB_DEFAULTS.repo;
+      }
+      if (!merged.githubBranch || !String(merged.githubBranch).trim()) {
+        merged.githubBranch = GITHUB_DEFAULTS.branch;
+      }
+      if (typeof merged.githubAutoCheckUpdate !== "boolean") {
+        merged.githubAutoCheckUpdate = true;
+      }
+      if (typeof merged.githubAutoSyncRules !== "boolean") {
+        merged.githubAutoSyncRules = true;
+      }
+      merged.migratedV200Core = true;
+      Object.assign(patch, {
+        userTypingGuardEnabled: merged.userTypingGuardEnabled,
+        soundAlertEnabled: merged.soundAlertEnabled,
+        handoffAutoSend: merged.handoffAutoSend,
+        watchdogProfile: merged.watchdogProfile,
+        githubRepo: merged.githubRepo,
+        githubBranch: merged.githubBranch,
+        githubAutoCheckUpdate: merged.githubAutoCheckUpdate,
+        githubAutoSyncRules: merged.githubAutoSyncRules,
+        migratedV200Core: true
+      });
+    }
+
+    return { config: merged, patch };
+  }
+
+  /**
+   * 比较 SemVer 版本号（返回 1 表示 a > b，-1 表示 a < b，0 表示相等）
+   */
+  function compareVersions(a, b) {
+    const parse = (v) =>
+      String(v || "0.0.0")
+        .replace(/^v/i, "")
+        .split("-")[0]
+        .split(".")
+        .map((n) => parseInt(n, 10) || 0);
+    const pa = parse(a);
+    const pb = parse(b);
+    const len = Math.max(pa.length, pb.length, 3);
+    for (let i = 0; i < len; i++) {
+      const na = pa[i] || 0;
+      const nb = pb[i] || 0;
+      if (na > nb) return 1;
+      if (na < nb) return -1;
+    }
+    return 0;
+  }
+
+  /**
+   * 严格校验并合并从 GitHub 同步的纯数据规则配置（绝不含可执行代码）
+   */
+  function mergeRemoteRules(remote) {
+    const baseSelectors = {};
+    for (const [key, list] of Object.entries(DEFAULT_REMOTE_RULES.selectors)) {
+      baseSelectors[key] = [...list];
+    }
+    const merged = {
+      schemaVersion: DEFAULT_REMOTE_RULES.schemaVersion,
+      updatedAt: DEFAULT_REMOTE_RULES.updatedAt,
+      selectors: baseSelectors,
+      extraCompactionKeywords: [],
+      extraErrorBannerKeywords: [],
+      extraVerificationKeywords: [],
+      extraVerificationExclude: []
+    };
+
+    if (!remote || typeof remote !== "object") return merged;
+
+    if (typeof remote.updatedAt === "string") {
+      merged.updatedAt = remote.updatedAt;
+    }
+
+    if (remote.selectors && typeof remote.selectors === "object") {
+      for (const key of Object.keys(baseSelectors)) {
+        const remoteList = remote.selectors[key];
+        if (Array.isArray(remoteList)) {
+          const valid = remoteList
+            .filter((s) => typeof s === "string" && s.trim().length > 0 && s.length <= 240)
+            .map((s) => s.trim());
+          if (valid.length) {
+            const seen = new Set(valid);
+            for (const fallback of baseSelectors[key]) {
+              if (!seen.has(fallback)) valid.push(fallback);
+            }
+            merged.selectors[key] = valid;
+          }
+        }
+      }
+    }
+
+    const arrayKeys = [
+      "extraCompactionKeywords",
+      "extraErrorBannerKeywords",
+      "extraVerificationKeywords",
+      "extraVerificationExclude"
+    ];
+    for (const k of arrayKeys) {
+      if (Array.isArray(remote[k])) {
+        merged[k] = remote[k]
+          .filter((s) => typeof s === "string" && s.trim().length > 0 && s.length <= 120)
+          .map((s) => s.trim());
+      }
+    }
+
+    return merged;
+  }
+
+  /**
    * 工具授权弹窗按钮文本分类与优先级打分器
-   * - always_first (默认): 始终允许 (300) > 允许 (200) > 允许一次 (100)
-   * - once_first:          允许一次 (300) > 允许 (200) > 始终允许 (100)
    */
   const NEGATIVE_APPROVAL_RX =
     /(不|拒|取消|禁|关闭|移除|删除|撤销|don't|dont|deny|reject|cancel|decline|never|revoke|remove|block|disable)/i;
@@ -331,16 +693,20 @@
       .filter(Boolean);
   }
 
-  function compileSafeRegex(patternStr) {
+  function compileSafeRegex(patternStr, defaultFlags = "i") {
     const raw = (patternStr || "").trim();
     if (!raw) return { rx: null, error: null };
     try {
       const slashMatch = raw.match(/^\/([\s\S]+)\/([gimsuy]*)$/);
       if (slashMatch) {
         const cleanFlags = slashMatch[2].replace(/g/g, "");
-        return { rx: new RegExp(slashMatch[1], cleanFlags || "i"), error: null };
+        return {
+          rx: new RegExp(slashMatch[1], cleanFlags || defaultFlags || "i"),
+          error: null
+        };
       }
-      return { rx: new RegExp(raw, "i"), error: null };
+      const cleanDefault = String(defaultFlags || "i").replace(/g/g, "");
+      return { rx: new RegExp(raw, cleanDefault || "i"), error: null };
     } catch (err) {
       return { rx: null, error: err.message };
     }
@@ -361,10 +727,6 @@
     );
   }
 
-  /**
-   * 检测工具授权弹窗卡片描述中是否包含高危黑名单关键词或正则（如 delete_file、删除、覆盖、rm -rf、只读资产路径等）
-   * 支持普通子串匹配（大小写不敏感）以及 /regex/i 正则条目。
-   */
   function checkApprovalBlacklist(cardContextText, blacklistRaw) {
     const text = String(cardContextText || "").trim();
     if (!text) return { blocked: false, matched: "", snippet: "" };
@@ -377,7 +739,6 @@
     for (const term of terms) {
       if (!term) continue;
 
-      // 支持 /pattern/flags 格式的高级正则黑名单项
       if (term.startsWith("/") && term.lastIndexOf("/") > 1) {
         const { rx } = compileSafeRegex(term);
         if (rx) {
@@ -577,24 +938,49 @@
   const ERROR_BANNER_RX =
     /something went wrong|an error occurred|network error|request failed|failed to generate|rate limit|quota exceeded|出了点问题|發生錯誤|请求失败|无法生成回复|网络异常|網路異常|连接中断|連線中斷/i;
 
-  function detectCompactionText(rawText) {
+  // 更严格的模型回复节点系统报错判定（避免模型正文提到 "network error" 时误判为页面报错）
+  const MODEL_SYSTEM_ERROR_RX =
+    /^(?:something went wrong|an error occurred|failed to generate|there was an error|sorry,\s*something went wrong|出了点问题|發生錯誤|无法生成回复|请求失败|网络异常|连接中断)/i;
+
+  function detectCompactionText(rawText, extraKeywords = []) {
     const clean = String(rawText || "").replace(/\s+/g, " ").trim();
     if (!clean || clean.length > 600) return "";
     const m = COMPACTION_STATUS_RX.exec(clean);
-    return m ? m[0].slice(0, 60) : "";
+    if (m) return m[0].slice(0, 60);
+    if (Array.isArray(extraKeywords) && extraKeywords.length) {
+      const lower = clean.toLowerCase();
+      for (const kw of extraKeywords) {
+        if (kw && lower.includes(String(kw).toLowerCase())) {
+          return String(kw).slice(0, 60);
+        }
+      }
+    }
+    return "";
   }
 
-  function isErrorBannerText(rawText) {
+  function isErrorBannerText(rawText, extraKeywords = []) {
     const clean = String(rawText || "").replace(/\s+/g, " ").trim();
     if (!clean || clean.length > 260) return false;
     if (COMPACTION_STATUS_RX.test(clean)) return false;
-    return ERROR_BANNER_RX.test(clean);
+    if (ERROR_BANNER_RX.test(clean)) return true;
+    if (Array.isArray(extraKeywords) && extraKeywords.length) {
+      const lower = clean.toLowerCase();
+      for (const kw of extraKeywords) {
+        if (kw && lower.includes(String(kw).toLowerCase())) return true;
+      }
+    }
+    return false;
   }
 
-  /**
-   * 检测最新一轮模型回复正文（剥离代码块后的末尾结论区 + 全文显式 [WAIT_REVIEW] 标记）
-   * 是否存在提示用户人工核验、确认或手动处理的语句。
-   */
+  function isModelReplySystemError(rawText, hasRetryBtn = false, extraKeywords = []) {
+    const clean = String(rawText || "").replace(/\s+/g, " ").trim();
+    if (!clean || clean.length > 180) return false;
+    if (COMPACTION_STATUS_RX.test(clean)) return false;
+    if (MODEL_SYSTEM_ERROR_RX.test(clean)) return true;
+    if (hasRetryBtn && isErrorBannerText(clean, extraKeywords)) return true;
+    return false;
+  }
+
   function detectUserVerificationPrompt(
     scopedTexts,
     customPattern,
@@ -607,7 +993,6 @@
     const stripSource = String(texts.strip_code || texts.full || "").trim();
     if (!stripSource) return null;
 
-    // 1. 显式 [WAIT_REVIEW] 标记在正文任意位置均生效
     const explicitIdx = stripSource.indexOf("[WAIT_REVIEW]");
     if (explicitIdx !== -1) {
       const start = Math.max(0, explicitIdx - 220);
@@ -619,7 +1004,6 @@
       };
     }
 
-    // 2. 扫描正文末尾 900 字（避免正文前段复盘或代码块注释造成误判）
     const tail = stripSource.slice(-900);
     const tailLower = tail.toLowerCase();
 
@@ -642,11 +1026,8 @@
 
     for (const term of terms) {
       if (!term) continue;
-      if (term.startsWith("/") && term.lastIndexOf("/") > 0) {
-        const lastSlash = term.lastIndexOf("/");
-        const body = term.slice(1, lastSlash);
-        const flags = term.slice(lastSlash + 1) || "i";
-        const { rx } = compileSafeRegex(body, flags);
+      if (term.startsWith("/") && term.lastIndexOf("/") > 1) {
+        const { rx } = compileSafeRegex(term);
         if (rx) {
           const m = rx.exec(tail);
           if (m && m[0]) {
@@ -678,9 +1059,6 @@
     return null;
   }
 
-  /**
-   * 解析用户配置的自动挂载 @工具列表（支持逗号/中文逗号/换行分隔，自动去除前导 @ 并去重）
-   */
   function parseAutoMountTools(raw) {
     const terms = parseCommaTerms(raw);
     const out = [];
@@ -698,7 +1076,70 @@
     return out;
   }
 
+  function parseQueueStepsShared(queueText) {
+    if (!queueText || !String(queueText).trim()) return [];
+    const text = String(queueText);
+    if (text.includes("\n---")) {
+      return text
+        .split(/\n---+\n?/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+    return text
+      .split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  /**
+   * 构造长对话冷启动续接单（支持日常主动换窗续接与死锁熔断续接）
+   */
+  function buildSessionHandoffSummary({
+    reason = "长对话上下文迁移续接",
+    url = "",
+    presetName = "",
+    mode = "loop",
+    queueText = "",
+    queueIndex = 0,
+    replyCount = 0,
+    maxReplies = 25,
+    estTokens = 0,
+    lastSentPrompt = "",
+    latestModelPreview = "",
+    customNote = ""
+  } = {}) {
+    const steps = parseQueueStepsShared(queueText);
+    const stepIdx = Math.max(0, Number(queueIndex) || 0);
+    const stepInfo =
+      mode === "queue"
+        ? `队列进度：第 ${Math.min(stepIdx + 1, Math.max(1, steps.length))}/${Math.max(1, steps.length)} 步`
+        : `循环进度：已完成 ${replyCount}/${maxReplies} 轮`;
+    const nextStepText =
+      mode === "queue" && steps[stepIdx] ? steps[stepIdx].slice(0, 500) : "";
+
+    const lines = [
+      `【GeminiWatcher 长会话冷启动续接单 · ${reason}】`,
+      presetName ? `当前工程档案：${presetName}` : "",
+      url ? `原会话参考链接：${url}` : "",
+      `${stepInfo} · 原会话估算上下文约 ${Math.round((Number(estTokens) || 0) / 1000)}k Tokens`,
+      lastSentPrompt
+        ? `原会话最后发送的指令：\n${String(lastSentPrompt).trim().slice(0, 600)}`
+        : "",
+      latestModelPreview
+        ? `原会话最新模型结论摘要：\n${String(latestModelPreview).trim().slice(0, 500)}`
+        : "",
+      nextStepText ? `接下来需要执行的当前步骤：\n${nextStepText}` : "",
+      customNote ? `补充说明：\n${String(customNote).trim()}` : "",
+      "请直接承接上述最新状态继续推进，不要重复已完成的工作。"
+    ];
+    return lines.filter(Boolean).join("\n\n");
+  }
+
   globalThis.GW_SHARED = {
+    EXTENSION_VERSION,
+    GITHUB_DEFAULTS,
+    WATCHDOG_PROFILES,
+    DEFAULT_REMOTE_RULES,
     DEFAULT_APPROVAL_BLACKLIST_GENERAL,
     DEFAULT_APPROVAL_BLACKLIST_M0,
     DEFAULT_USER_VERIFICATION_KEYWORDS,
@@ -707,16 +1148,22 @@
     GMS_V95_M0_BRANCH_RULES,
     BUILTIN_PRESETS,
     DEFAULT_CONFIG,
+    migrateConfig,
+    compareVersions,
+    mergeRemoteRules,
     classifyApprovalLabel,
     checkApprovalBlacklist,
     parseCommaTerms,
+    parseQueueStepsShared,
     compileSafeRegex,
     renderTemplateVars,
     evaluateScopedBranchRules,
     buildScopedTextsFromRawMarkdown,
     detectCompactionText,
     isErrorBannerText,
+    isModelReplySystemError,
     detectUserVerificationPrompt,
-    parseAutoMountTools
+    parseAutoMountTools,
+    buildSessionHandoffSummary
   };
 })();

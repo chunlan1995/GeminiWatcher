@@ -1,13 +1,14 @@
 /**
- * GeminiWatcher MAIN-World Upstream Telemetry Probe
+ * GeminiWatcher v2.0.0 MAIN-World Upstream Telemetry Probe
  * 无侵入监听 Gemini 网页版上游流式接口 (StreamGenerate / batchexecute)，
- * 实时向 Content Script 汇报上游连接状态、HTTP 状态码、TTFB 首包延迟与接收字节数。
+ * 跟踪活跃并发流计数，避免后台杂项请求干扰主生成流状态判定。
  */
 (() => {
   if (window.__GEMINI_WATCHER_PROBE_INSTALLED__) return;
   window.__GEMINI_WATCHER_PROBE_INSTALLED__ = true;
 
   const SOURCE = "GEMINI_WATCHER_NET";
+  const activeChatStreams = new Set();
 
   function isGeminiRpcUrl(url) {
     if (!url || typeof url !== "string") return false;
@@ -33,6 +34,7 @@
           source: SOURCE,
           type,
           ts: Date.now(),
+          activeStreams: activeChatStreams.size,
           ...payload
         },
         "*"
@@ -60,8 +62,10 @@
       const startTs = Date.now();
       let firstByteTs = 0;
       let lastLoaded = 0;
+      let settled = false;
 
       if (isChatStream) {
+        activeChatStreams.add(reqId);
         emit("UPSTREAM_START", {
           reqId,
           transport: "XHR",
@@ -70,6 +74,20 @@
       } else {
         emit("RPC_PING", { reqId, transport: "XHR" });
       }
+
+      const finishStream = (eventType, extra = {}) => {
+        if (settled) return;
+        settled = true;
+        if (isChatStream) activeChatStreams.delete(reqId);
+        emit(eventType, {
+          reqId,
+          durationMs: Date.now() - startTs,
+          ttfbMs: firstByteTs ? firstByteTs - startTs : Date.now() - startTs,
+          totalBytes: lastLoaded,
+          isChatStream,
+          ...extra
+        });
+      };
 
       this.addEventListener("readystatechange", () => {
         if (this.readyState === 2 && isChatStream) {
@@ -86,7 +104,12 @@
         if (!firstByteTs) {
           firstByteTs = now;
         }
-        const loaded = typeof e.loaded === "number" ? e.loaded : (this.responseText ? this.responseText.length : 0);
+        const loaded =
+          typeof e.loaded === "number"
+            ? e.loaded
+            : this.responseText
+            ? this.responseText.length
+            : 0;
         const deltaBytes = Math.max(0, loaded - lastLoaded);
         lastLoaded = loaded;
 
@@ -101,35 +124,31 @@
 
       this.addEventListener("loadend", () => {
         if (!isChatStream) return;
-        const durationMs = Date.now() - startTs;
         const ok = this.status >= 200 && this.status < 400;
-        emit(ok ? "UPSTREAM_END" : "UPSTREAM_ERROR", {
-          reqId,
-          status: this.status,
-          durationMs,
-          ttfbMs: firstByteTs ? firstByteTs - startTs : durationMs,
-          totalBytes: lastLoaded
+        finishStream(ok ? "UPSTREAM_END" : "UPSTREAM_ERROR", {
+          status: this.status
         });
       });
 
       this.addEventListener("error", () => {
-        emit("UPSTREAM_ERROR", {
-          reqId,
+        finishStream("UPSTREAM_ERROR", {
           status: this.status || 0,
-          durationMs: Date.now() - startTs,
-          totalBytes: lastLoaded,
-          reason: "XHR Network Error",
-          isChatStream
+          reason: "XHR Network Error"
         });
+      });
+
+      this.addEventListener("timeout", () => {
+        if (isChatStream) {
+          finishStream("UPSTREAM_ERROR", {
+            status: this.status || 0,
+            reason: "XHR Timeout"
+          });
+        }
       });
 
       this.addEventListener("abort", () => {
         if (isChatStream) {
-          emit("UPSTREAM_ABORT", {
-            reqId,
-            durationMs: Date.now() - startTs,
-            totalBytes: lastLoaded
-          });
+          finishStream("UPSTREAM_ABORT", { status: this.status || 0 });
         }
       });
     }
@@ -155,6 +174,7 @@
       const startTs = Date.now();
 
       if (isChatStream) {
+        activeChatStreams.add(reqId);
         emit("UPSTREAM_START", {
           reqId,
           transport: "FETCH",
@@ -173,6 +193,7 @@
           });
 
           if (!response.ok) {
+            activeChatStreams.delete(reqId);
             emit("UPSTREAM_ERROR", {
               reqId,
               status: response.status,
@@ -184,7 +205,6 @@
             return response;
           }
 
-          // Clone 旁路读取字节数，绝不阻塞或消费原始响应流
           try {
             const cloned = response.clone();
             if (cloned.body && typeof cloned.body.getReader === "function") {
@@ -205,6 +225,7 @@
                       deltaBytes: len
                     });
                   }
+                  activeChatStreams.delete(reqId);
                   emit("UPSTREAM_END", {
                     reqId,
                     status: response.status,
@@ -213,14 +234,19 @@
                     totalBytes
                   });
                 } catch (streamErr) {
+                  activeChatStreams.delete(reqId);
                   emit("UPSTREAM_ERROR", {
                     reqId,
                     status: response.status || 0,
-                    reason: String(streamErr && streamErr.message ? streamErr.message : streamErr)
+                    isChatStream: true,
+                    reason: String(
+                      streamErr && streamErr.message ? streamErr.message : streamErr
+                    )
                   });
                 }
               })();
             } else {
+              activeChatStreams.delete(reqId);
               emit("UPSTREAM_END", {
                 reqId,
                 status: response.status,
@@ -230,6 +256,7 @@
               });
             }
           } catch (_) {
+            activeChatStreams.delete(reqId);
             emit("UPSTREAM_END", {
               reqId,
               status: response.status,
@@ -239,6 +266,7 @@
         }
         return response;
       } catch (err) {
+        if (isChatStream) activeChatStreams.delete(reqId);
         emit("UPSTREAM_ERROR", {
           reqId,
           status: 0,

@@ -1,0 +1,22 @@
+{
+  "version": "2.0.0",
+  "repo": "chunlan1995/GeminiWatcher",
+  "branch": "main",
+  "files": [
+    "manifest.json",
+    "config/file-manifest.json",
+    "config/remote-rules.json",
+    "icons/icon16.png",
+    "icons/icon48.png",
+    "icons/icon128.png",
+    "src/presets.js",
+    "src/injected.js",
+    "src/background.js",
+    "src/content.js",
+    "src/popup.html",
+    "src/popup.js",
+    "src/updater.html",
+    "src/updater.js",
+    "README.md"
+  ]
+}
