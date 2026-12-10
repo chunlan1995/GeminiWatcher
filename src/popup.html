@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <title>GeminiWatcher v1.2.1 控制台</title>
+  <title>GeminiWatcher v1.2.2 控制台</title>
   <style>
     :root {
       color-scheme: dark;
@@ -113,6 +113,11 @@
       border-radius: 8px;
       padding: 8px 10px;
       margin-bottom: 10px;
+    }
+    .blacklist-subbox {
+      margin-top: 7px;
+      padding-top: 7px;
+      border-top: 1px dashed rgba(248, 113, 113, 0.35);
     }
     .section-hdr {
       display: flex;
@@ -288,7 +293,7 @@
 <body>
   <div class="top-bar">
     <div class="title">
-      <span>GeminiWatcher v1.2.1</span>
+      <span>GeminiWatcher v1.2.2</span>
       <span id="livePhase" class="pill">未连接</span>
     </div>
     <button id="openSidePanelBtn" class="mini-btn">侧边栏常驻</button>
@@ -322,7 +327,7 @@
     </div>
   </div>
 
-  <!-- 工具弹窗极速自动审批专区 -->
+  <!-- 工具弹窗极速自动审批 & 高危黑名单拦截专区 -->
   <div class="approve-card">
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
       <label for="autoApproveTools" style="font-weight:700;color:#86efac;font-size:12px;">⚡ 工具调用弹窗自动审批 (MCP / 工具权限)</label>
@@ -339,13 +344,24 @@
       <label for="autoApproveWhenPaused" style="font-size:11px;color:#cbd5e1;">手动对话时也自动审批 (无需开启自动追问)</label>
       <input type="checkbox" id="autoApproveWhenPaused" />
     </div>
+
+    <div class="blacklist-subbox">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:5px;">
+        <label for="autoApproveBlacklistEnabled" style="font-weight:700;color:#fca5a5;font-size:11.5px;">🛑 高危操作黑名单拦截 (命中暂停点击并桌面告警)</label>
+        <input type="checkbox" id="autoApproveBlacklistEnabled" />
+      </div>
+      <div id="blacklistFieldWrap">
+        <textarea id="autoApproveBlacklist" rows="2" style="background:#0f172a;font-size:11px;padding:5px 7px;" placeholder="逗号或换行分隔高危词/正则，如: delete_file, 删除, 覆盖, rm -rf, D:\BlueMS"></textarea>
+        <div class="hint">当授权弹窗卡片描述中命中任一词条或 <code>/正则/i</code> 时，立即中止自动点击并推送高优告警。</div>
+      </div>
+    </div>
   </div>
 
   <!-- 工程专案预设档案切换 -->
   <div class="preset-bar">
     <label for="presetSelect" style="font-size:11px;font-weight:700;color:#93c5fd;display:flex;justify-content:space-between;">
       <span>工程专案预设档案 (Profile Presets)</span>
-      <span id="presetBadge" style="color:#64748b;font-weight:400;">一键装载队列+铁律</span>
+      <span id="presetBadge" style="color:#64748b;font-weight:400;">一键装载队列+铁律+黑名单</span>
     </label>
     <div class="preset-row">
       <select id="presetSelect" style="flex:1;padding:5px 7px;font-size:11.5px;background:#0f172a;"></select>

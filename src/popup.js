@@ -2,6 +2,7 @@ const {
   BUILTIN_PRESETS,
   DEFAULT_CONFIG,
   GENERAL_BRANCH_RULES,
+  DEFAULT_APPROVAL_BLACKLIST_GENERAL,
   parseCommaTerms,
   evaluateScopedBranchRules,
   buildScopedTextsFromRawMarkdown
@@ -41,6 +42,10 @@ function syncSectionVisibility() {
   ).checked
     ? "block"
     : "none";
+  document.getElementById("blacklistFieldWrap").style.display =
+    document.getElementById("autoApproveBlacklistEnabled").checked
+      ? "block"
+      : "none";
 }
 
 function populatePresetDropdown(selectedId) {
@@ -356,6 +361,14 @@ function applyPresetObjectToForm(preset) {
     document.getElementById("autoApproveWhenPaused").checked =
       preset.autoApproveWhenPaused;
   }
+  if (typeof preset.autoApproveBlacklistEnabled === "boolean") {
+    document.getElementById("autoApproveBlacklistEnabled").checked =
+      preset.autoApproveBlacklistEnabled;
+  }
+  if (typeof preset.autoApproveBlacklist === "string") {
+    document.getElementById("autoApproveBlacklist").value =
+      preset.autoApproveBlacklist;
+  }
 
   currentRules = cloneObj(preset.branchRules || GENERAL_BRANCH_RULES);
   renderRulesEditor();
@@ -375,6 +388,10 @@ function loadForm() {
       cfg.autoApprovePriority || "always_first";
     document.getElementById("autoApproveWhenPaused").checked =
       cfg.autoApproveWhenPaused !== false;
+    document.getElementById("autoApproveBlacklistEnabled").checked =
+      cfg.autoApproveBlacklistEnabled !== false;
+    document.getElementById("autoApproveBlacklist").value =
+      cfg.autoApproveBlacklist ?? DEFAULT_APPROVAL_BLACKLIST_GENERAL;
 
     document.getElementById("mode").value = cfg.mode || "loop";
     document.getElementById("loopPrompt").value = cfg.loopPrompt || "";
@@ -434,6 +451,12 @@ function buildFormPatch() {
     autoApprovePriority: document.getElementById("autoApprovePriority").value,
     autoApproveWhenPaused: document.getElementById("autoApproveWhenPaused")
       .checked,
+    autoApproveBlacklistEnabled: document.getElementById(
+      "autoApproveBlacklistEnabled"
+    ).checked,
+    autoApproveBlacklist: document
+      .getElementById("autoApproveBlacklist")
+      .value.trim(),
     activePresetId: document.getElementById("presetSelect").value,
     mode: document.getElementById("mode").value,
     loopPrompt:
@@ -523,8 +546,12 @@ async function pollTelemetry() {
     if (!res.telemetry) return;
     const t = res.telemetry;
 
-    document.getElementById("livePhase").textContent = t.phase || "IDLE";
-    document.getElementById("liveDetail").textContent = t.phaseDetail || "";
+    document.getElementById("livePhase").textContent = t.blockedApprovalKeyword
+      ? "BLOCKED"
+      : t.phase || "IDLE";
+    document.getElementById("liveDetail").textContent = t.blockedApprovalKeyword
+      ? `🛑 高危拦截 [${t.blockedApprovalKeyword}]，请切回页面人工确认`
+      : t.phaseDetail || "";
     document.getElementById("liveConv").textContent = t.convId
       ? t.convId.slice(0, 10)
       : "未落盘新会话";
@@ -540,7 +567,11 @@ async function pollTelemetry() {
       t.modelCount || 0
     } (~${kTok}T)`;
     const subInfo =
-      t.execSubstate === "TOOL_OR_THINKING" ? " [思考/工具]" : "";
+      t.execSubstate === "APPROVAL_BLOCKED"
+        ? " [🛑高危拦截]"
+        : t.execSubstate === "TOOL_OR_THINKING"
+        ? " [思考/工具]"
+        : "";
     document.getElementById("liveUp").textContent = `${
       t.upstreamState || "IDLE"
     }${subInfo}`;
@@ -549,10 +580,16 @@ async function pollTelemetry() {
         ? `队列 ${t.queueIndex || 0}/${t.queueTotal || 0}`
         : `${t.replyCount || 0}/${t.maxReplies || 25} 轮`;
 
-    const lastLbl = t.lastApprovedLabel ? ` [${t.lastApprovedLabel}]` : "";
-    document.getElementById("liveApproval").textContent = `${
-      t.approvalCount || 0
-    } 次${lastLbl}`;
+    const approvalEl = document.getElementById("liveApproval");
+    if (t.blockedApprovalKeyword) {
+      approvalEl.style.color = "#f87171";
+      approvalEl.textContent = `🛑 拦截 [${t.blockedApprovalKeyword}]`;
+    } else {
+      approvalEl.style.color = "#4ade80";
+      const blkNote =
+        t.blockedApprovalCount > 0 ? ` (拦${t.blockedApprovalCount})` : "";
+      approvalEl.textContent = `${t.approvalCount || 0} 次${blkNote}`;
+    }
 
     document.getElementById("livePreview").textContent =
       t.latestModelPreview || "暂无模型回复摘要...";
@@ -581,6 +618,12 @@ document.addEventListener("DOMContentLoaded", () => {
   document
     .getElementById("tokenHandoffEnabled")
     .addEventListener("change", syncSectionVisibility);
+  document
+    .getElementById("autoApproveBlacklistEnabled")
+    .addEventListener("change", () => {
+      syncSectionVisibility();
+      saveForm();
+    });
 
   document.getElementById("enabled").addEventListener("change", saveForm);
   document.getElementById("lockToSession").addEventListener("change", saveForm);
@@ -723,13 +766,18 @@ document.addEventListener("DOMContentLoaded", () => {
     if (res && res.ok) {
       const branched = res.resp && res.resp.branched;
       const approved = res.resp && res.resp.approved;
-      showToast(
-        approved
-          ? "已自动点击工具授权按钮"
-          : branched
-          ? `已命中分支 [${branched}] 并发送追问`
-          : "已触发单步推进"
-      );
+      const blocked = res.resp && res.resp.blocked;
+      if (blocked) {
+        showToast(`高危拦截中 [${blocked}]，请先在页面人工确认`, "#f87171");
+      } else {
+        showToast(
+          approved
+            ? "已自动点击工具授权按钮"
+            : branched
+            ? `已命中分支 [${branched}] 并发送追问`
+            : "已触发单步推进"
+        );
+      }
     } else {
       showToast((res && res.error) || "未找到目标 Gemini 页面", "#f87171");
     }

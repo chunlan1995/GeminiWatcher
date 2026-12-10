@@ -1,15 +1,20 @@
 /**
- * GeminiWatcher v1.2.1 Background Service Worker
+ * GeminiWatcher v1.2.2 Background Service Worker
  * 职责：
  * 1. 防丢弃保护：锁定所有 gemini.google.com 标签页 autoDiscardable = false
  * 2. 单会话锁定路由：识别被绑定的主推进标签页 (boundTabId + boundConvId)，杜绝多开窗口串台误刷新
  * 3. 连通性探测：在执行自动刷新前先做真实网络探测，防止断网刷新坠入恐龙错误页
- * 4. 分级硬假死看门狗：区分普通状态与工具/编译运行态，仅对已绑定的活跃主会话做假死自愈刷新
+ * 4. 分级硬假死看门狗：保护人工核验检查点与高危黑名单拦截挂起态，仅对真实假死会话做安全刷新
  */
 
 importScripts("/src/presets.js");
 
-const { DEFAULT_CONFIG, GENERAL_BRANCH_RULES } = globalThis.GW_SHARED;
+const {
+  DEFAULT_CONFIG,
+  GENERAL_BRANCH_RULES,
+  DEFAULT_APPROVAL_BLACKLIST_GENERAL,
+  DEFAULT_APPROVAL_BLACKLIST_M0
+} = globalThis.GW_SHARED;
 
 const NOTIFICATION_ICON =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAACXBIWXMAAAsTAAALEwEAmpwYAAAAPUlEQVR4nO3BMQEAAADCoPVPbQwfoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+BsYAAAF7hZJ0AAAAAElFTkSuQmCC";
@@ -86,16 +91,16 @@ async function getConfig() {
   });
 }
 
-async function pushNotification(title, message) {
+async function pushNotification(title, message, priority = 1, forceNotify = false) {
   const cfg = await getConfig();
-  if (!cfg.notifyOnEvents) return;
+  if (!forceNotify && !cfg.notifyOnEvents) return;
   try {
     chrome.notifications.create({
       type: "basic",
       iconUrl: NOTIFICATION_ICON,
       title: `GeminiWatcher · ${title}`,
       message: String(message || ""),
-      priority: 1
+      priority: Math.min(2, Math.max(0, Number(priority) || 1))
     });
   } catch (_) {}
 }
@@ -135,7 +140,11 @@ async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
   }
 
   const session = tabSessions.get(tabId) || {};
-  if (session.phase === "WAIT_REVIEW" || session.phase === "WAIT_APPROVAL") {
+  if (
+    session.phase === "WAIT_REVIEW" ||
+    session.phase === "WAIT_APPROVAL" ||
+    session.execSubstate === "APPROVAL_BLOCKED"
+  ) {
     return { ok: false, skipped: `protected phase ${session.phase}` };
   }
 
@@ -146,7 +155,8 @@ async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
     await chrome.storage.local.set({ enabled: false });
     await pushNotification(
       "达到最大自愈刷新上限",
-      `已连续刷新 ${nextReloadCount - 1} 次仍未恢复，已自动暂停推进以保护会话。`
+      `已连续刷新 ${nextReloadCount - 1} 次仍未恢复，已自动暂停推进以保护会话。`,
+      2
     );
     return { ok: false, skipped: "maxReloads exceeded" };
   }
@@ -162,6 +172,8 @@ async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
     reloadCount: nextReloadCount,
     replyCount: snapshotPayload.replyCount ?? session.replyCount ?? 0,
     approvalCount: snapshotPayload.approvalCount ?? session.approvalCount ?? 0,
+    blockedApprovalCount:
+      snapshotPayload.blockedApprovalCount ?? session.blockedApprovalCount ?? 0,
     mainStepSentCount:
       snapshotPayload.mainStepSentCount ?? session.mainStepSentCount ?? 0,
     branchHitCount: snapshotPayload.branchHitCount ?? session.branchHitCount ?? 0,
@@ -233,7 +245,11 @@ async function inspectFrozenTabs() {
 
   for (const [tabId, session] of tabSessions.entries()) {
     if (!isTabAuthorizedForWatchdog(tabId, session, cfg)) continue;
-    if (session.phase === "WAIT_REVIEW" || session.phase === "WAIT_APPROVAL") {
+    if (
+      session.phase === "WAIT_REVIEW" ||
+      session.phase === "WAIT_APPROVAL" ||
+      session.execSubstate === "APPROVAL_BLOCKED"
+    ) {
       continue;
     }
 
@@ -394,7 +410,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       case "NOTIFY_EVENT": {
-        await pushNotification(msg.title || "状态提醒", msg.message || "");
+        await pushNotification(
+          msg.title || "状态提醒",
+          msg.message || "",
+          msg.priority ?? 1,
+          Boolean(msg.forceNotify)
+        );
         sendResponse({ ok: true });
         break;
       }
@@ -490,12 +511,21 @@ chrome.runtime.onInstalled.addListener(() => {
     if (!Array.isArray(merged.branchRules)) {
       merged.branchRules = GENERAL_BRANCH_RULES;
     }
-    // v1.2.1 一次性平滑升级：将旧版本默认关闭的自动审批升级为默认开启 + 优先「始终允许」
     if (!existing || !existing.migratedV121AutoApprove) {
       merged.autoApproveTools = true;
       merged.autoApprovePriority = "always_first";
       merged.autoApproveWhenPaused = true;
       merged.migratedV121AutoApprove = true;
+    }
+    if (!existing || !existing.migratedV122Blacklist) {
+      merged.autoApproveBlacklistEnabled = true;
+      if (!merged.autoApproveBlacklist || !String(merged.autoApproveBlacklist).trim()) {
+        merged.autoApproveBlacklist =
+          merged.activePresetId === "gms_v95_m0"
+            ? DEFAULT_APPROVAL_BLACKLIST_M0
+            : DEFAULT_APPROVAL_BLACKLIST_GENERAL;
+      }
+      merged.migratedV122Blacklist = true;
     }
     chrome.storage.local.set(merged);
   });

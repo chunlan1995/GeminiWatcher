@@ -1,8 +1,14 @@
 /**
- * GeminiWatcher v1.2.1 Shared Presets, Priority Auto-Approval Classifier & Scoped Branching Engine
+ * GeminiWatcher v1.2.2 Shared Presets, Priority Auto-Approval Classifier, Blacklist Guard & Scoped Branching Engine
  * 同时供 Service Worker (background.js)、Content Script (content.js) 与控制台 (popup.js) 复用。
  */
 (() => {
+  const DEFAULT_APPROVAL_BLACKLIST_GENERAL =
+    "delete_file, rm -rf, rmdir, del /f, Remove-Item, format , drop table, truncate , git push --force, git reset --hard, git clean -fd, 删除, 覆盖, 清空, 格式化";
+
+  const DEFAULT_APPROVAL_BLACKLIST_M0 =
+    "delete_file, rm -rf, rmdir, del /f, Remove-Item, overwrite, git push --force, git reset --hard, git clean -fd, D:\\BlueMS, wz95, 删除, 覆盖, 清空";
+
   const GENERAL_BRANCH_RULES = [
     {
       id: "rule_error_fix",
@@ -158,7 +164,9 @@
       toolStalledSec: 300,
       autoApproveTools: true,
       autoApprovePriority: "always_first",
-      autoApproveWhenPaused: true
+      autoApproveWhenPaused: true,
+      autoApproveBlacklistEnabled: true,
+      autoApproveBlacklist: DEFAULT_APPROVAL_BLACKLIST_GENERAL
     },
     gms_v95_m0: {
       id: "gms_v95_m0",
@@ -185,7 +193,9 @@
       toolStalledSec: 420,
       autoApproveTools: true,
       autoApprovePriority: "always_first",
-      autoApproveWhenPaused: true
+      autoApproveWhenPaused: true,
+      autoApproveBlacklistEnabled: true,
+      autoApproveBlacklist: DEFAULT_APPROVAL_BLACKLIST_M0
     }
   };
 
@@ -218,7 +228,10 @@
     autoApproveTools: true,
     autoApprovePriority: "always_first", // "always_first" | "once_first"
     autoApproveWhenPaused: true,
+    autoApproveBlacklistEnabled: true,
+    autoApproveBlacklist: DEFAULT_APPROVAL_BLACKLIST_GENERAL,
     migratedV121AutoApprove: true,
+    migratedV122Blacklist: true,
     hardFreezeSec: 45,
     retryBeforeReload: 1,
     maxReloads: 5,
@@ -229,7 +242,6 @@
 
   /**
    * 工具授权弹窗按钮文本分类与优先级打分器
-   * 确保同屏同时存在 [拒绝] [允许] [始终允许] 时，无论 DOM 先后顺序如何，严格按优先级选出最优按钮：
    * - always_first (默认): 始终允许 (300) > 允许 (200) > 允许一次 (100)
    * - once_first:          允许一次 (300) > 允许 (200) > 始终允许 (100)
    */
@@ -269,7 +281,6 @@
     if (priorityMode === "once_first") {
       score = tier === "once" ? 300 : tier === "allow" ? 200 : 100;
     } else {
-      // 默认 always_first：严格优先「始终允许」，若无则「允许」，再其次「允许一次」
       score = tier === "always" ? 300 : tier === "allow" ? 200 : 100;
     }
 
@@ -316,6 +327,54 @@
         .trim() +
       suffix
     );
+  }
+
+  /**
+   * 检测工具授权弹窗卡片描述中是否包含高危黑名单关键词或正则（如 delete_file、删除、覆盖、rm -rf、只读资产路径等）
+   * 支持普通子串匹配（大小写不敏感）以及 /regex/i 正则条目。
+   */
+  function checkApprovalBlacklist(cardContextText, blacklistRaw) {
+    const text = String(cardContextText || "").trim();
+    if (!text) return { blocked: false, matched: "", snippet: "" };
+
+    const terms = parseCommaTerms(blacklistRaw);
+    if (!terms.length) return { blocked: false, matched: "", snippet: "" };
+
+    const lower = text.toLowerCase();
+
+    for (const term of terms) {
+      if (!term) continue;
+
+      // 支持 /pattern/flags 格式的高级正则黑名单项
+      if (term.startsWith("/") && term.lastIndexOf("/") > 1) {
+        const { rx } = compileSafeRegex(term);
+        if (rx) {
+          const m = rx.exec(text);
+          if (m && m[0]) {
+            return {
+              blocked: true,
+              ruleTerm: term,
+              matched: m[0].slice(0, 48),
+              snippet: extractContextSnippet(text, m.index, m[0].length)
+            };
+          }
+        }
+        continue;
+      }
+
+      const idx = lower.indexOf(term.toLowerCase());
+      if (idx !== -1) {
+        const actual = text.slice(idx, idx + term.length);
+        return {
+          blocked: true,
+          ruleTerm: term,
+          matched: actual,
+          snippet: extractContextSnippet(text, idx, term.length)
+        };
+      }
+    }
+
+    return { blocked: false, matched: "", snippet: "" };
   }
 
   function renderTemplateVars(templateStr, vars, fallbackPrompt = "") {
@@ -481,11 +540,14 @@
   }
 
   globalThis.GW_SHARED = {
+    DEFAULT_APPROVAL_BLACKLIST_GENERAL,
+    DEFAULT_APPROVAL_BLACKLIST_M0,
     GENERAL_BRANCH_RULES,
     GMS_V95_M0_BRANCH_RULES,
     BUILTIN_PRESETS,
     DEFAULT_CONFIG,
     classifyApprovalLabel,
+    checkApprovalBlacklist,
     parseCommaTerms,
     compileSafeRegex,
     renderTemplateVars,
