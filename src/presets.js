@@ -1,5 +1,5 @@
 /**
- * GeminiWatcher v1.2.3 Shared Presets, Priority Auto-Approval Classifier, Blacklist Guard & Scoped Branching Engine
+ * GeminiWatcher v1.2.4 Shared Presets, Priority Auto-Approval Classifier, Blacklist Guard, User Verification Guard & Scoped Branching Engine
  * 同时供 Service Worker (background.js)、Content Script (content.js) 与控制台 (popup.js) 复用。
  */
 (() => {
@@ -8,6 +8,12 @@
 
   const DEFAULT_APPROVAL_BLACKLIST_M0 =
     "delete_file, rm -rf, rmdir, del /f, Remove-Item, overwrite, git push --force, git reset --hard, git clean -fd, D:\\BlueMS, wz95, 删除, 覆盖, 清空";
+
+  const DEFAULT_USER_VERIFICATION_KEYWORDS =
+    "请核验, 请你核验, 请您核验, 请肉眼核验, 请人工核验, 需要你核验, 需要您核验, 待你核验, 待您核验, 请确认, 请你确认, 请您确认, 需要你确认, 需要您确认, 待你确认, 待您确认, 请核对, 请检查并确认, 请先验证, 请手动验证, 请手动处理, 请你处理, 请您处理, 确认后告诉我, 确认后继续, 核验后继续, 等待你的确认, 等待您的确认, 等待用户确认, 等你确认, [WAIT_REVIEW], please verify, please confirm, please review, needs your verification, need your confirmation, awaiting your confirmation, awaiting your review, waiting for your confirmation, confirm to proceed, verify before continuing";
+
+  const DEFAULT_USER_VERIFICATION_EXCLUDE =
+    "无需人工确认, 无需你确认, 无需您确认, 无需用户确认, 无需二次确认, 无需等待确认, 已自动核验通过, no confirmation needed, without waiting for confirmation";
 
   const GENERAL_BRANCH_RULES = [
     {
@@ -151,6 +157,13 @@
       maxConsecutiveBranchHits: 3,
       branchRules: GENERAL_BRANCH_RULES,
       pauseOnImageArtifact: false,
+      pauseOnUserVerification: true,
+      reviewModalPopupEnabled: true,
+      userVerificationKeywords: DEFAULT_USER_VERIFICATION_KEYWORDS,
+      autoMountToolsEnabled: false,
+      autoMountToolsList: "",
+      autoMountToolsScope: "every_turn",
+      autoMountPrefillManual: true,
       periodicAnchorEnabled: false,
       periodicAnchorInterval: 4,
       periodicAnchorText:
@@ -180,6 +193,13 @@
       maxConsecutiveBranchHits: 3,
       branchRules: GMS_V95_M0_BRANCH_RULES,
       pauseOnImageArtifact: true,
+      pauseOnUserVerification: true,
+      reviewModalPopupEnabled: true,
+      userVerificationKeywords: DEFAULT_USER_VERIFICATION_KEYWORDS,
+      autoMountToolsEnabled: false,
+      autoMountToolsList: "",
+      autoMountToolsScope: "every_turn",
+      autoMountPrefillManual: true,
       periodicAnchorEnabled: true,
       periodicAnchorInterval: 3,
       periodicAnchorText:
@@ -214,6 +234,13 @@
     maxConsecutiveBranchHits: 3,
     branchRules: GENERAL_BRANCH_RULES,
     pauseOnImageArtifact: false,
+    pauseOnUserVerification: true,
+    reviewModalPopupEnabled: true,
+    userVerificationKeywords: DEFAULT_USER_VERIFICATION_KEYWORDS,
+    autoMountToolsEnabled: false,
+    autoMountToolsList: "",
+    autoMountToolsScope: "every_turn", // "every_turn" | "first_turn_only"
+    autoMountPrefillManual: true,
     periodicAnchorEnabled: false,
     periodicAnchorInterval: 3,
     periodicAnchorText: BUILTIN_PRESETS.gms_v95_m0.periodicAnchorText,
@@ -236,6 +263,7 @@
     migratedV121AutoApprove: true,
     migratedV122Blacklist: true,
     migratedV123DeadlockCompaction: true,
+    migratedV124UserReviewModal: true,
     hardFreezeSec: 45,
     retryBeforeReload: 1,
     maxReloads: 5,
@@ -563,9 +591,118 @@
     return ERROR_BANNER_RX.test(clean);
   }
 
+  /**
+   * 检测最新一轮模型回复正文（剥离代码块后的末尾结论区 + 全文显式 [WAIT_REVIEW] 标记）
+   * 是否存在提示用户人工核验、确认或手动处理的语句。
+   */
+  function detectUserVerificationPrompt(
+    scopedTexts,
+    customPattern,
+    customExcludePattern
+  ) {
+    const texts =
+      typeof scopedTexts === "string"
+        ? buildScopedTextsFromRawMarkdown(scopedTexts)
+        : scopedTexts || {};
+    const stripSource = String(texts.strip_code || texts.full || "").trim();
+    if (!stripSource) return null;
+
+    // 1. 显式 [WAIT_REVIEW] 标记在正文任意位置均生效
+    const explicitIdx = stripSource.indexOf("[WAIT_REVIEW]");
+    if (explicitIdx !== -1) {
+      const start = Math.max(0, explicitIdx - 220);
+      const end = Math.min(stripSource.length, explicitIdx + 160);
+      return {
+        matched: "[WAIT_REVIEW]",
+        snippet: extractContextSnippet(stripSource, explicitIdx, 13),
+        excerpt: stripSource.slice(start, end).trim()
+      };
+    }
+
+    // 2. 扫描正文末尾 900 字（避免正文前段复盘或代码块注释造成误判）
+    const tail = stripSource.slice(-900);
+    const tailLower = tail.toLowerCase();
+
+    const excludeRaw =
+      typeof customExcludePattern === "string" && customExcludePattern.trim()
+        ? customExcludePattern
+        : DEFAULT_USER_VERIFICATION_EXCLUDE;
+    const excludeTerms = parseCommaTerms(excludeRaw);
+    for (const ex of excludeTerms) {
+      if (ex && tailLower.includes(ex.toLowerCase())) {
+        return { matched: "", snippet: "", excerpt: "", exemptedBy: ex };
+      }
+    }
+
+    const patternRaw =
+      typeof customPattern === "string" && customPattern.trim()
+        ? customPattern
+        : DEFAULT_USER_VERIFICATION_KEYWORDS;
+    const terms = parseCommaTerms(patternRaw);
+
+    for (const term of terms) {
+      if (!term) continue;
+      if (term.startsWith("/") && term.lastIndexOf("/") > 0) {
+        const lastSlash = term.lastIndexOf("/");
+        const body = term.slice(1, lastSlash);
+        const flags = term.slice(lastSlash + 1) || "i";
+        const { rx } = compileSafeRegex(body, flags);
+        if (rx) {
+          const m = rx.exec(tail);
+          if (m && m[0]) {
+            const start = Math.max(0, m.index - 180);
+            const end = Math.min(tail.length, m.index + m[0].length + 220);
+            return {
+              matched: m[0].slice(0, 60),
+              snippet: extractContextSnippet(tail, m.index, m[0].length),
+              excerpt: tail.slice(start, end).trim()
+            };
+          }
+        }
+        continue;
+      }
+
+      const idx = tailLower.indexOf(term.toLowerCase());
+      if (idx !== -1) {
+        const actual = tail.slice(idx, idx + term.length);
+        const start = Math.max(0, idx - 180);
+        const end = Math.min(tail.length, idx + term.length + 220);
+        return {
+          matched: actual,
+          snippet: extractContextSnippet(tail, idx, term.length),
+          excerpt: tail.slice(start, end).trim()
+        };
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * 解析用户配置的自动挂载 @工具列表（支持逗号/中文逗号/换行分隔，自动去除前导 @ 并去重）
+   */
+  function parseAutoMountTools(raw) {
+    const terms = parseCommaTerms(raw);
+    const out = [];
+    const seen = new Set();
+    for (const t of terms) {
+      const clean = String(t || "")
+        .replace(/^[@＠]+/, "")
+        .trim();
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(clean);
+    }
+    return out;
+  }
+
   globalThis.GW_SHARED = {
     DEFAULT_APPROVAL_BLACKLIST_GENERAL,
     DEFAULT_APPROVAL_BLACKLIST_M0,
+    DEFAULT_USER_VERIFICATION_KEYWORDS,
+    DEFAULT_USER_VERIFICATION_EXCLUDE,
     GENERAL_BRANCH_RULES,
     GMS_V95_M0_BRANCH_RULES,
     BUILTIN_PRESETS,
@@ -578,6 +715,8 @@
     evaluateScopedBranchRules,
     buildScopedTextsFromRawMarkdown,
     detectCompactionText,
-    isErrorBannerText
+    isErrorBannerText,
+    detectUserVerificationPrompt,
+    parseAutoMountTools
   };
 })();

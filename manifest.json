@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "GeminiWatcher - Anti-Sleep & Autonomous Session Driver",
-  "version": "1.2.3",
-  "description": "防止 Gemini 标签页休眠、工具弹窗优先级自动审批与高危黑名单拦截、上下文压缩防误刷新保护、无限等待/会话死锁熔断与一键续接插件。",
+  "version": "1.2.4",
+  "description": "防止 Gemini 标签页休眠、上下文核验自动暂停与居中弹窗确认、每轮自动挂载 @工具/MCP 扩展、工具弹窗优先级自动审批与高危黑名单拦截、上下文压缩防误刷新保护与会话死锁熔断插件。",
   "permissions": [
     "storage",
     "tabs",
@@ -18,21 +18,30 @@
   },
   "action": {
     "default_popup": "src/popup.html",
-    "default_title": "GeminiWatcher v1.2.3 控制台"
+    "default_title": "GeminiWatcher v1.2.4 控制台"
   },
   "side_panel": {
     "default_path": "src/popup.html"
   },
   "content_scripts": [
     {
-      "matches": ["https://gemini.google.com/*"],
-      "js": ["src/injected.js"],
+      "matches": [
+        "https://gemini.google.com/*"
+      ],
+      "js": [
+        "src/injected.js"
+      ],
       "run_at": "document_start",
       "world": "MAIN"
     },
     {
-      "matches": ["https://gemini.google.com/*"],
-      "js": ["src/presets.js", "src/content.js"],
+      "matches": [
+        "https://gemini.google.com/*"
+      ],
+      "js": [
+        "src/presets.js",
+        "src/content.js"
+      ],
       "run_at": "document_idle"
     }
   ]

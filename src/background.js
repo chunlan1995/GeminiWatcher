@@ -1,5 +1,5 @@
 /**
- * GeminiWatcher v1.2.3 Background Service Worker
+ * GeminiWatcher v1.2.4 Background Service Worker
  * 职责：
  * 1. 防丢弃保护：锁定所有 gemini.google.com 标签页 autoDiscardable = false
  * 2. 单会话锁定路由：识别被绑定的主推进标签页 (boundTabId + boundConvId)，杜绝多开窗口串台误刷新
@@ -13,7 +13,8 @@ const {
   DEFAULT_CONFIG,
   GENERAL_BRANCH_RULES,
   DEFAULT_APPROVAL_BLACKLIST_GENERAL,
-  DEFAULT_APPROVAL_BLACKLIST_M0
+  DEFAULT_APPROVAL_BLACKLIST_M0,
+  DEFAULT_USER_VERIFICATION_KEYWORDS
 } = globalThis.GW_SHARED;
 
 const NOTIFICATION_ICON =
@@ -581,6 +582,33 @@ chrome.runtime.onInstalled.addListener(() => {
       if (!merged.maxDeadlockStrikes) merged.maxDeadlockStrikes = 2;
       if (!merged.reloadCooldownSec) merged.reloadCooldownSec = 25;
       merged.migratedV123DeadlockCompaction = true;
+    }
+    if (!existing || !existing.migratedV124UserReviewModal) {
+      if (typeof merged.pauseOnUserVerification !== "boolean") {
+        merged.pauseOnUserVerification = true;
+      }
+      if (typeof merged.reviewModalPopupEnabled !== "boolean") {
+        merged.reviewModalPopupEnabled = true;
+      }
+      if (
+        !merged.userVerificationKeywords ||
+        !String(merged.userVerificationKeywords).trim()
+      ) {
+        merged.userVerificationKeywords = DEFAULT_USER_VERIFICATION_KEYWORDS;
+      }
+      if (typeof merged.autoMountToolsEnabled !== "boolean") {
+        merged.autoMountToolsEnabled = false;
+      }
+      if (typeof merged.autoMountToolsList !== "string") {
+        merged.autoMountToolsList = "";
+      }
+      if (!merged.autoMountToolsScope) {
+        merged.autoMountToolsScope = "every_turn";
+      }
+      if (typeof merged.autoMountPrefillManual !== "boolean") {
+        merged.autoMountPrefillManual = true;
+      }
+      merged.migratedV124UserReviewModal = true;
     }
     chrome.storage.local.set(merged);
   });
