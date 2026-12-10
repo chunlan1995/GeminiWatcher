@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <title>GeminiWatcher v1.2 控制台</title>
+  <title>GeminiWatcher v1.2.1 控制台</title>
   <style>
     :root {
       color-scheme: dark;
@@ -106,6 +106,13 @@
       display: flex;
       gap: 6px;
       margin-top: 5px;
+    }
+    .approve-card {
+      background: rgba(20, 83, 45, 0.22);
+      border: 1px solid rgba(34, 197, 94, 0.35);
+      border-radius: 8px;
+      padding: 8px 10px;
+      margin-bottom: 10px;
     }
     .section-hdr {
       display: flex;
@@ -281,7 +288,7 @@
 <body>
   <div class="top-bar">
     <div class="title">
-      <span>GeminiWatcher v1.2</span>
+      <span>GeminiWatcher v1.2.1</span>
       <span id="livePhase" class="pill">未连接</span>
     </div>
     <button id="openSidePanelBtn" class="mini-btn">侧边栏常驻</button>
@@ -300,12 +307,12 @@
       <div class="live-item"><span>上下文: </span><strong id="liveCtx">--</strong></div>
       <div class="live-item"><span>上游: </span><strong id="liveUp">--</strong></div>
       <div class="live-item"><span>进度: </span><strong id="liveProg">--</strong></div>
-      <div class="live-item"><span>分支命中: </span><strong id="liveBranch">0 次</strong></div>
+      <div class="live-item"><span>自动审批: </span><strong id="liveApproval" style="color:#4ade80;">0 次</strong></div>
     </div>
     <div id="livePreview" class="live-preview">等待上游回复遥测...</div>
   </div>
 
-  <!-- 远程人工核验审批框（当会话处于 WAIT_REVIEW 时自动弹出） -->
+  <!-- 远程人工核验审批框 -->
   <div id="remoteReviewBox" class="review-remote-box">
     <div id="remoteReviewTitle" style="font-size:11.5px;font-weight:700;color:#fcd34d;">🔍 待人工核验截图或里程碑</div>
     <input type="text" id="remoteReviewNote" placeholder="输入像素/对齐/封包瑕疵批注以原地打回重修..." style="background:#0f172a;font-size:11.5px;" />
@@ -315,7 +322,26 @@
     </div>
   </div>
 
-  <!-- 工程专案预设档案切换 (内置 GMS v95.1 M0 专案) -->
+  <!-- 工具弹窗极速自动审批专区 -->
+  <div class="approve-card">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+      <label for="autoApproveTools" style="font-weight:700;color:#86efac;font-size:12px;">⚡ 工具调用弹窗自动审批 (MCP / 工具权限)</label>
+      <input type="checkbox" id="autoApproveTools" />
+    </div>
+    <div class="field" style="margin-bottom:6px;">
+      <label for="autoApprovePriority" style="font-size:11px;color:#cbd5e1;">按钮点击优先级策略</label>
+      <select id="autoApprovePriority" style="background:#0f172a;padding:5px 7px;font-size:11.5px;">
+        <option value="always_first">优先点击「始终允许」，若无则点击「允许 / 允许一次」</option>
+        <option value="once_first">优先点击「允许一次 / 允许」，最后回退「始终允许」</option>
+      </select>
+    </div>
+    <div style="display:flex;align-items:center;justify-content:space-between;">
+      <label for="autoApproveWhenPaused" style="font-size:11px;color:#cbd5e1;">手动对话时也自动审批 (无需开启自动追问)</label>
+      <input type="checkbox" id="autoApproveWhenPaused" />
+    </div>
+  </div>
+
+  <!-- 工程专案预设档案切换 -->
   <div class="preset-bar">
     <label for="presetSelect" style="font-size:11px;font-weight:700;color:#93c5fd;display:flex;justify-content:space-between;">
       <span>工程专案预设档案 (Profile Presets)</span>
@@ -460,10 +486,6 @@
     </div>
   </div>
 
-  <div class="switch-row">
-    <label for="autoApproveTools">自动点击工具权限确认弹窗 (允许 / 始终允许)</label>
-    <input type="checkbox" id="autoApproveTools" />
-  </div>
   <div class="switch-row">
     <label for="audioKeepAlive">静音 WebAudio 强力防后台休眠</label>
     <input type="checkbox" id="audioKeepAlive" />

@@ -1,5 +1,5 @@
 /**
- * GeminiWatcher v1.2 Background Service Worker
+ * GeminiWatcher v1.2.1 Background Service Worker
  * 职责：
  * 1. 防丢弃保护：锁定所有 gemini.google.com 标签页 autoDiscardable = false
  * 2. 单会话锁定路由：识别被绑定的主推进标签页 (boundTabId + boundConvId)，杜绝多开窗口串台误刷新
@@ -130,13 +130,11 @@ async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
     return { ok: false, skipped: "not gemini url" };
   }
 
-  // 单会话锁定校验：绝不刷新未被锁定的旁路观测标签页
   if (cfg.lockToSession && cfg.boundTabId && tabId !== cfg.boundTabId) {
     return { ok: false, skipped: "not bound target tab" };
   }
 
   const session = tabSessions.get(tabId) || {};
-  // 处于人工核验检查点或等待工具授权时，绝不触发自动刷新
   if (session.phase === "WAIT_REVIEW" || session.phase === "WAIT_APPROVAL") {
     return { ok: false, skipped: `protected phase ${session.phase}` };
   }
@@ -163,6 +161,7 @@ async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
     timestamp: Date.now(),
     reloadCount: nextReloadCount,
     replyCount: snapshotPayload.replyCount ?? session.replyCount ?? 0,
+    approvalCount: snapshotPayload.approvalCount ?? session.approvalCount ?? 0,
     mainStepSentCount:
       snapshotPayload.mainStepSentCount ?? session.mainStepSentCount ?? 0,
     branchHitCount: snapshotPayload.branchHitCount ?? session.branchHitCount ?? 0,
@@ -238,7 +237,6 @@ async function inspectFrozenTabs() {
       continue;
     }
 
-    // 若最后已知状态为工具编译/深度思考中，同步放宽主线程心跳容忍度
     const effectiveLimitMs =
       session.execSubstate === "TOOL_OR_THINKING"
         ? Math.max(baseFreezeMs, 120 * 1000)
@@ -256,7 +254,6 @@ async function inspectFrozenTabs() {
   }
 }
 
-// 挑选优先展示与控制的 Gemini 标签页（优先已绑定标签页，其次当前激活标签页）
 async function resolveTargetGeminiTab(preferredTabId = null) {
   const cfg = await getConfig();
   const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
@@ -477,7 +474,6 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   pendingReloadWaiters.delete(tabId);
   chrome.storage.local.remove(`gw_recovery_tab_${tabId}`);
 
-  // 若被关闭的恰好是当前绑定锁定的标签页，清空 boundTabId（保留 boundConvId 以便重开同 URL 接管，同时若无 convId 则自动暂停）
   const cfg = await getConfig();
   if (cfg.boundTabId === tabId) {
     if (cfg.boundConvId) {
@@ -493,6 +489,13 @@ chrome.runtime.onInstalled.addListener(() => {
     const merged = { ...DEFAULT_CONFIG, ...existing };
     if (!Array.isArray(merged.branchRules)) {
       merged.branchRules = GENERAL_BRANCH_RULES;
+    }
+    // v1.2.1 一次性平滑升级：将旧版本默认关闭的自动审批升级为默认开启 + 优先「始终允许」
+    if (!existing || !existing.migratedV121AutoApprove) {
+      merged.autoApproveTools = true;
+      merged.autoApprovePriority = "always_first";
+      merged.autoApproveWhenPaused = true;
+      merged.migratedV121AutoApprove = true;
     }
     chrome.storage.local.set(merged);
   });

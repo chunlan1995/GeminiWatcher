@@ -55,7 +55,6 @@ function populatePresetDropdown(selectedId) {
   }
 }
 
-// ==================== 分作用域 + 负向豁免词 分支规则卡片编辑器 ====================
 function renderRulesEditor() {
   const container = document.getElementById("rulesContainer");
   while (container.firstChild) container.removeChild(container.firstChild);
@@ -72,7 +71,6 @@ function renderRulesEditor() {
     const card = document.createElement("div");
     card.className = rule.enabled ? "rule-card" : "rule-card disabled";
 
-    // 1. 顶部：启用开关 + 规则名称 + 优先级上移 + 删除
     const top = document.createElement("div");
     top.className = "rule-top";
 
@@ -117,7 +115,6 @@ function renderRulesEditor() {
 
     top.append(chk, nameInput, upBtn, delBtn);
 
-    // 2. 匹配类型 + 扫描作用域 (matchScope)
     const metaRow = document.createElement("div");
     metaRow.className = "rule-row2";
 
@@ -154,7 +151,6 @@ function renderRulesEditor() {
 
     metaRow.append(typeSel, scopeSel);
 
-    // 3. 正向匹配特征词 & 负向豁免排除词
     const patternInput = document.createElement("input");
     patternInput.type = "text";
     patternInput.className = "rule-sub-input";
@@ -185,7 +181,6 @@ function renderRulesEditor() {
       rule.excludePattern = excludeInput.value;
     });
 
-    // 4. 路由动作 (含 pause_checkpoint 人工核验挂起)
     const actionRow = document.createElement("div");
     actionRow.className = "rule-action-row";
 
@@ -243,7 +238,6 @@ function renderRulesEditor() {
   });
 }
 
-// ==================== 作用域与豁免词沙盒测试器 ====================
 function runSandboxTest() {
   const out = document.getElementById("testResultBox");
   out.style.display = "block";
@@ -351,6 +345,17 @@ function applyPresetObjectToForm(preset) {
   if (preset.toolStalledSec) {
     document.getElementById("toolStalledSec").value = preset.toolStalledSec;
   }
+  if (typeof preset.autoApproveTools === "boolean") {
+    document.getElementById("autoApproveTools").checked = preset.autoApproveTools;
+  }
+  if (preset.autoApprovePriority) {
+    document.getElementById("autoApprovePriority").value =
+      preset.autoApprovePriority;
+  }
+  if (typeof preset.autoApproveWhenPaused === "boolean") {
+    document.getElementById("autoApproveWhenPaused").checked =
+      preset.autoApproveWhenPaused;
+  }
 
   currentRules = cloneObj(preset.branchRules || GENERAL_BRANCH_RULES);
   renderRulesEditor();
@@ -363,6 +368,14 @@ function loadForm() {
     document.getElementById("enabled").checked = Boolean(cfg.enabled);
     document.getElementById("lockToSession").checked =
       cfg.lockToSession !== false;
+
+    document.getElementById("autoApproveTools").checked =
+      cfg.autoApproveTools !== false;
+    document.getElementById("autoApprovePriority").value =
+      cfg.autoApprovePriority || "always_first";
+    document.getElementById("autoApproveWhenPaused").checked =
+      cfg.autoApproveWhenPaused !== false;
+
     document.getElementById("mode").value = cfg.mode || "loop";
     document.getElementById("loopPrompt").value = cfg.loopPrompt || "";
     document.getElementById("queueText").value = cfg.queueText || "";
@@ -403,9 +416,6 @@ function loadForm() {
     document.getElementById("maxReplies").value = cfg.maxReplies || 25;
     document.getElementById("stalledSec").value = cfg.stalledSec || 75;
     document.getElementById("toolStalledSec").value = cfg.toolStalledSec || 360;
-    document.getElementById("autoApproveTools").checked = Boolean(
-      cfg.autoApproveTools
-    );
     document.getElementById("audioKeepAlive").checked =
       cfg.audioKeepAlive !== false;
     document.getElementById("autoReloadOnStall").checked =
@@ -420,6 +430,10 @@ function buildFormPatch() {
   return {
     enabled: document.getElementById("enabled").checked,
     lockToSession: document.getElementById("lockToSession").checked,
+    autoApproveTools: document.getElementById("autoApproveTools").checked,
+    autoApprovePriority: document.getElementById("autoApprovePriority").value,
+    autoApproveWhenPaused: document.getElementById("autoApproveWhenPaused")
+      .checked,
     activePresetId: document.getElementById("presetSelect").value,
     mode: document.getElementById("mode").value,
     loopPrompt:
@@ -464,7 +478,6 @@ function buildFormPatch() {
       60,
       Number(document.getElementById("toolStalledSec").value) || 360
     ),
-    autoApproveTools: document.getElementById("autoApproveTools").checked,
     audioKeepAlive: document.getElementById("audioKeepAlive").checked,
     autoReloadOnStall: document.getElementById("autoReloadOnStall").checked,
     notifyOnEvents: document.getElementById("notifyOnEvents").checked
@@ -473,14 +486,13 @@ function buildFormPatch() {
 
 function saveForm() {
   const patch = buildFormPatch();
-  // 若开启了推进且开启了单会话锁定，但当前尚未绑定任何标签页，自动锁定到当前检测到的活跃 Gemini 标签页
   chrome.storage.local.get(["boundTabId", "boundConvId"], (cur) => {
     if (patch.enabled && patch.lockToSession && !cur.boundTabId && activeTabId) {
       patch.boundTabId = activeTabId;
       patch.boundConvId = activeConvId || "";
     }
     chrome.storage.local.set(patch, () => {
-      showToast("全部配置已保存并实时同步到主推进会话");
+      showToast("全部配置已保存并实时生效");
     });
   });
 }
@@ -537,17 +549,14 @@ async function pollTelemetry() {
         ? `队列 ${t.queueIndex || 0}/${t.queueTotal || 0}`
         : `${t.replyCount || 0}/${t.maxReplies || 25} 轮`;
 
-    const holdInfo =
-      t.consecutiveBranchHits > 0
-        ? ` (修正${t.consecutiveBranchHits}/${t.maxConsecutiveBranchHits || 3})`
-        : "";
-    document.getElementById("liveBranch").textContent = `${
-      t.branchHitCount || 0
-    } 次${holdInfo}`;
+    const lastLbl = t.lastApprovedLabel ? ` [${t.lastApprovedLabel}]` : "";
+    document.getElementById("liveApproval").textContent = `${
+      t.approvalCount || 0
+    } 次${lastLbl}`;
+
     document.getElementById("livePreview").textContent =
       t.latestModelPreview || "暂无模型回复摘要...";
 
-    // 同步远程人工核验审批栏
     const revBox = document.getElementById("remoteReviewBox");
     if (t.phase === "WAIT_REVIEW") {
       revBox.style.display = "flex";
@@ -575,6 +584,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
   document.getElementById("enabled").addEventListener("change", saveForm);
   document.getElementById("lockToSession").addEventListener("change", saveForm);
+  document
+    .getElementById("autoApproveTools")
+    .addEventListener("change", saveForm);
+  document
+    .getElementById("autoApprovePriority")
+    .addEventListener("change", saveForm);
+  document
+    .getElementById("autoApproveWhenPaused")
+    .addEventListener("change", saveForm);
   document.getElementById("saveBtn").addEventListener("click", saveForm);
 
   document
@@ -596,7 +614,6 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     });
 
-  // 预设装载、导入、导出
   document.getElementById("applyPresetBtn").addEventListener("click", () => {
     const pid = document.getElementById("presetSelect").value;
     const preset = BUILTIN_PRESETS[pid];
@@ -648,7 +665,6 @@ document.addEventListener("DOMContentLoaded", () => {
       e.target.value = "";
     });
 
-  // 远程人工核验通过/打回
   document
     .getElementById("remoteApproveBtn")
     .addEventListener("click", async () => {
@@ -706,8 +722,13 @@ document.addEventListener("DOMContentLoaded", () => {
     });
     if (res && res.ok) {
       const branched = res.resp && res.resp.branched;
+      const approved = res.resp && res.resp.approved;
       showToast(
-        branched ? `已命中分支 [${branched}] 并发送追问` : "已触发单步推进"
+        approved
+          ? "已自动点击工具授权按钮"
+          : branched
+          ? `已命中分支 [${branched}] 并发送追问`
+          : "已触发单步推进"
       );
     } else {
       showToast((res && res.error) || "未找到目标 Gemini 页面", "#f87171");
@@ -753,6 +774,11 @@ document.addEventListener("DOMContentLoaded", () => {
     if (changes.enabled) {
       document.getElementById("enabled").checked = Boolean(
         changes.enabled.newValue
+      );
+    }
+    if (changes.autoApproveTools) {
+      document.getElementById("autoApproveTools").checked = Boolean(
+        changes.autoApproveTools.newValue
       );
     }
   });

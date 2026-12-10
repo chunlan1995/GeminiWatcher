@@ -1,12 +1,13 @@
 /**
- * GeminiWatcher v1.2 Content Engine & Shadow-DOM Telemetry HUD
+ * GeminiWatcher v1.2.1 Content Engine & Shadow-DOM Telemetry HUD
  *
- * 新增 v1.2 五大长程工程适配能力：
- * 1. 单会话锁定隔离 (Per-Tab / convId Binding)：仅被锁定的主会话执行自动推进与自愈，副窗口自动进入 OBSERVE_ONLY 只读遥测
- * 2. 工具执行 / 深度思考 / 授权审批感知与分级超时：识别 Thinking 折叠块、工具进度条与「允许/始终允许」按钮，C++ 长编译绝不误刷新
- * 3. 分支规则作用域过滤 + 负向豁免词：支持 strip_code / code_only / tail_only / full 及 excludePattern，杜绝排错复盘与异常抛错代码误触发死循环
- * 4. 截图/里程碑人工核验检查点 (WAIT_REVIEW)：支持 pause_checkpoint 动作与 PNG/图像产物自动挂起，HUD 内置「核验通过 / 批注打回重修」审批栏
- * 5. M0 铁律周期锚点与高 Token 自动归档交接：周期性注入约束提醒，突破 Token 水位自动发送 AGENTS.md 归档交接单并优雅停机
+ * 核心能力：
+ * 1. 工具调用弹窗极速优先级自动审批 (Priority Auto-Approval)：
+ *    - 约 200ms 级 DOM 突变极速响应，兼容 position:fixed CDK 浮层与嵌套带图标的 Material Button
+ *    - 全场候选打分排序：严格优先点击「始终允许 / Always allow」，若不存在则自动回退点击「允许 / Allow」或「允许一次」
+ *    - 支持手动对话独立自动审批 (autoApproveWhenPaused)，HUD 一键快捷开关与审批计数展示
+ * 2. 单会话锁定隔离 (Per-Tab / convId Binding) + 多重防休眠 (Anti-Sleep)
+ * 3. 工具/思考态长超时保护 (THINKING) + 分作用域/豁免词分支路由 + 截图人工核验检查点 (WAIT_REVIEW) + M0 铁律周期锚点与高水位归档
  */
 (() => {
   if (window.__GEMINI_WATCHER_CONTENT_ACTIVE__) return;
@@ -15,6 +16,7 @@
   const {
     DEFAULT_CONFIG,
     GENERAL_BRANCH_RULES,
+    classifyApprovalLabel,
     parseCommaTerms,
     renderTemplateVars,
     evaluateScopedBranchRules
@@ -27,8 +29,10 @@
     // PAUSED | OBSERVE_ONLY | IDLE | STREAMING | THINKING | SILENCE_WAIT | SENDING | WAITING_UPSTREAM | WAIT_APPROVAL | WAIT_REVIEW | NET_JITTER | RECOVERING | COMPLETED
     phase: "PAUSED",
     phaseDetail: "待命观察中",
-    execSubstate: "NONE", // NONE | THINKING | TOOL_OR_THINKING | APPROVAL
+    execSubstate: "NONE", // NONE | TOOL_OR_THINKING | APPROVAL
     pendingApprovalLabel: "",
+    approvalCount: 0,
+    lastApprovedLabel: "",
     lastAutoApproveAt: 0,
     lastApprovalNotifiedSig: "",
 
@@ -94,6 +98,7 @@
 
   let port = null;
   let silenceTimer = null;
+  let fastApprovalTimer = null;
   let audioCtx = null;
   let wakeLockSentinel = null;
 
@@ -157,26 +162,20 @@
   // ==================== 单会话锁定判定 (Per-Tab & convId Scope Isolation) ====================
   function getSessionLockStatus() {
     if (!config.enabled) {
-      return { authorized: false, reason: "自动推进未启用" };
+      return { authorized: false, reason: "自动追问未启用" };
     }
     if (!config.lockToSession) {
       return { authorized: true, reason: "全局推进模式" };
     }
-
-    // 若尚未获取本页 tabId，暂不抢跑
     if (!runtime.tabId) {
       return { authorized: false, reason: "正在校验标签页身份..." };
     }
-
-    // 情况 1：boundTabId 已指定且不是当前标签页
     if (config.boundTabId && config.boundTabId !== runtime.tabId) {
       return {
         authorized: false,
         reason: `只读观测 · 主推进已锁定在标签页 #${config.boundTabId}`
       };
     }
-
-    // 情况 2：boundTabId 为空（例如绑定标签页曾重开），靠 boundConvId 匹配认领
     if (!config.boundTabId && config.boundConvId) {
       if (runtime.convId === config.boundConvId) {
         chrome.storage.local.set({ boundTabId: runtime.tabId });
@@ -187,8 +186,6 @@
         reason: `只读观测 · 主推进已锁定在会话 ${config.boundConvId.slice(0, 8)}`
       };
     }
-
-    // 情况 3：当前就是 boundTabId，但用户在侧边栏切到了另一个不同的历史会话！
     if (
       config.boundConvId &&
       runtime.convId &&
@@ -199,8 +196,6 @@
         reason: `会话已切换 (锁定为 ${config.boundConvId.slice(0, 8)}，当前 ${runtime.convId.slice(0, 8)})`
       };
     }
-
-    // 情况 4：当前是 boundTabId，开启时还在 /app 新对话，现在首问落盘生成了 /app/<id>，自动补绑 convId
     if (
       config.boundTabId === runtime.tabId &&
       !config.boundConvId &&
@@ -210,12 +205,22 @@
       chrome.storage.local.set({ boundConvId: runtime.convId });
       addLog("info", `已自动锁定持久化会话 ID: ${runtime.convId.slice(0, 8)}`);
     }
-
     return { authorized: true, reason: "当前会话已锁定为主推进目标" };
   }
 
   function isSessionAuthorized() {
     return getSessionLockStatus().authorized;
+  }
+
+  /**
+   * 判断当前页面是否允许执行「工具弹窗自动审批」：
+   * - 当此页面是已授权的自动推进会话时，只要 autoApproveTools 为 true 即允许；
+   * - 当未开启自动追问（用户手动聊天模式）或处于其他标签页时，只要 autoApproveTools && autoApproveWhenPaused 为 true 即允许自动点击放行！
+   */
+  function shouldAutoApproveHere() {
+    if (!config.autoApproveTools) return false;
+    if (isSessionAuthorized()) return true;
+    return Boolean(config.autoApproveWhenPaused);
   }
 
   async function bindAndEnableThisSession(enableFlag = true) {
@@ -237,7 +242,208 @@
     );
   }
 
-  // ==================== 1. 多重防休眠保活层 (Multi-Layer Anti-Sleep) ====================
+  // ==================== 1. 工具授权按钮优先级扫描与极速点击引擎 ====================
+  const EXCLUDED_APPROVAL_CONTAINERS =
+    "#gemini-watcher-hud-host, nav, aside, [role='navigation'], bard-sidenav, side-nav, conversations-list, user-query, pre, code, code-block, rich-textarea";
+
+  function isButtonActuallyVisible(el) {
+    if (!el || el.disabled || el.getAttribute("aria-disabled") === "true") {
+      return false;
+    }
+    // 使用 getBoundingClientRect 替代 offsetParent，完美兼容 position:fixed 的 CDK 弹窗浮层
+    const rect = el.getBoundingClientRect();
+    if (!rect || rect.width < 12 || rect.height < 12) return false;
+    if (rect.bottom < 0 || rect.top > window.innerHeight + 40) return false;
+
+    const style = window.getComputedStyle(el);
+    if (
+      style.display === "none" ||
+      style.visibility === "hidden" ||
+      Number(style.opacity) === 0 ||
+      style.pointerEvents === "none"
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * 剥离 Angular Material 按钮内的 mat-icon / google-symbols 图标字体文本（如 "check 始终允许" -> "始终允许"）
+   */
+  function extractCleanButtonLabel(btn) {
+    const mdcLabel = btn.querySelector(".mdc-button__label, .mat-mdc-button-touch-target + span");
+    if (mdcLabel) {
+      const t = (mdcLabel.innerText || mdcLabel.textContent || "").trim();
+      if (t) return t;
+    }
+
+    const clone = btn.cloneNode(true);
+    clone
+      .querySelectorAll(
+        "mat-icon, .mat-icon, .google-symbols, .material-icons, svg, img, .mat-mdc-button-ripple, .mat-ripple"
+      )
+      .forEach((iconEl) => iconEl.remove());
+
+    const text = (clone.innerText || clone.textContent || "").replace(/\s+/g, " ").trim();
+    if (text) return text;
+
+    return (btn.getAttribute("aria-label") || "").trim();
+  }
+
+  function collectCandidateButtons(rootNode, outList) {
+    if (!rootNode || !rootNode.querySelectorAll) return;
+    const nodes = rootNode.querySelectorAll("button, [role='button']");
+    for (const node of nodes) {
+      outList.push(node);
+    }
+    // 兼顾可能使用 open ShadowRoot 的自定义审批组件
+    const allEls = rootNode.querySelectorAll("*");
+    for (const el of allEls) {
+      if (el.id === "gemini-watcher-hud-host") continue;
+      if (el.shadowRoot) {
+        collectCandidateButtons(el.shadowRoot, outList);
+      }
+    }
+  }
+
+  /**
+   * 扫描整个页面与 CDK 浮层中所有可见的工具授权按钮，并按优先级返回得分最高的一项
+   * 即使 DOM 顺序是 [拒绝] -> [允许] -> [始终允许]，始终允许 (300分) 也会稳压 允许 (200分) 被选中！
+   */
+  function findBestApprovalCandidate() {
+    const rawButtons = [];
+    collectCandidateButtons(document.body, rawButtons);
+    if (!rawButtons.length) return null;
+
+    const priorityMode = config.autoApprovePriority || "always_first";
+    const candidates = [];
+    const now = Date.now();
+
+    for (const btn of rawButtons) {
+      if (btn.closest && btn.closest(EXCLUDED_APPROVAL_CONTAINERS)) continue;
+      if (!isButtonActuallyVisible(btn)) continue;
+
+      // 单元素防连点冷却：同一个 DOM 按钮点击后 3.5 秒内不再重复触发，等待后端响应消失
+      const lastClickedTs = Number(btn.dataset && btn.dataset.gwApprovedTs) || 0;
+      if (lastClickedTs && now - lastClickedTs < 3500) continue;
+
+      const label = extractCleanButtonLabel(btn);
+      const classified = classifyApprovalLabel(label, priorityMode);
+      if (!classified) continue;
+
+      // 若按钮位于 Material Dialog / CDK 浮层或工具确认卡片内，给予同级微弱优先加分 (+10)
+      const inOverlayOrDialog = Boolean(
+        btn.closest &&
+          btn.closest(
+            ".cdk-overlay-container, mat-dialog-container, [role='dialog'], [role='alertdialog']"
+          )
+      );
+
+      candidates.push({
+        button: btn,
+        label: classified.label,
+        tier: classified.tier,
+        score: classified.score + (inOverlayOrDialog ? 10 : 0)
+      });
+    }
+
+    if (!candidates.length) return null;
+
+    candidates.sort((a, b) => b.score - a.score);
+    return {
+      best: candidates[0],
+      allLabels: candidates.map((c) => c.label)
+    };
+  }
+
+  /**
+   * 触发兼容 Angular / Zone.js / Material Ripple 的真实序列单次点击
+   */
+  function triggerRobustButtonClick(btn) {
+    try {
+      btn.dataset.gwApprovedTs = String(Date.now());
+      const rect = btn.getBoundingClientRect();
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const evInit = {
+        bubbles: true,
+        cancelable: true,
+        view: window,
+        clientX: cx,
+        clientY: cy
+      };
+      btn.dispatchEvent(new PointerEvent("pointerdown", evInit));
+      btn.dispatchEvent(new MouseEvent("mousedown", evInit));
+      btn.dispatchEvent(new PointerEvent("pointerup", evInit));
+      btn.dispatchEvent(new MouseEvent("mouseup", evInit));
+      btn.click();
+      return true;
+    } catch (_) {
+      try {
+        btn.click();
+        return true;
+      } catch (__) {
+        return false;
+      }
+    }
+  }
+
+  function tryPerformFastAutoApproval() {
+    const found = findBestApprovalCandidate();
+    if (!found || !found.best) return false;
+
+    const { best, allLabels } = found;
+
+    if (!shouldAutoApproveHere()) {
+      // 未开启自动审批时，标记挂起保护状态，防止超时误刷新
+      runtime.execSubstate = "APPROVAL";
+      runtime.pendingApprovalLabel = best.label;
+      if (isSessionAuthorized() && runtime.phase !== "WAIT_APPROVAL") {
+        setPhase(
+          "WAIT_APPROVAL",
+          `等待点击工具授权 [${allLabels.join(" / ")}] (已暂停超时刷新)`
+        );
+      }
+      return false;
+    }
+
+    if (Date.now() - runtime.lastAutoApproveAt < 650) return false;
+
+    const clicked = triggerRobustButtonClick(best.button);
+    if (clicked) {
+      runtime.lastAutoApproveAt = Date.now();
+      runtime.lastActivityAt = Date.now();
+      runtime.approvalCount += 1;
+      runtime.lastApprovedLabel = best.label;
+
+      const candidatesNote =
+        allLabels.length > 1 ? ` (候选: ${allLabels.join(" / ")})` : "";
+      addLog(
+        "ok",
+        `自动审批已点击 [${best.label}]${candidatesNote}`
+      );
+
+      if (isSessionAuthorized()) {
+        runtime.awaitingReplyForTurn = true;
+        setPhase("THINKING", `已自动审批 [${best.label}]，工具继续执行中...`);
+        scheduleTurnEvaluation(2500);
+      } else {
+        renderHud();
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function scheduleFastApprovalCheck(delayMs = 180) {
+    if (fastApprovalTimer) return;
+    fastApprovalTimer = setTimeout(() => {
+      fastApprovalTimer = null;
+      tryPerformFastAutoApproval();
+    }, delayMs);
+  }
+
+  // ==================== 2. 多重防休眠保活层 (Multi-Layer Anti-Sleep) ====================
   function acquireWebLock() {
     if (runtime.webLockHeld || !navigator.locks || !navigator.locks.request) return;
     runtime.webLockHeld = true;
@@ -358,7 +564,7 @@
     }
   }
 
-  // ==================== 2. DOM 语义、思考/工具/审批态与分作用域文本扫描 ====================
+  // ==================== 3. DOM 语义、思考/工具态与分作用域文本扫描 ====================
   function queryUserElements() {
     const primary = document.querySelectorAll("user-query");
     if (primary.length) return Array.from(primary);
@@ -380,7 +586,7 @@
       'button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop, .stop-icon'
     );
     for (const el of candidates) {
-      if (el && el.offsetParent !== null) return true;
+      if (el && isButtonActuallyVisible(el)) return true;
     }
     const matStop = document.querySelector(
       'button mat-icon[data-mat-icon-name="stop"]'
@@ -389,28 +595,16 @@
     return false;
   }
 
-  /**
-   * 检测工具权限审批按钮（如 MCP / Workspace 工具弹出的「允许 / 始终允许 / Allow / Always allow」）
-   * 以及深度思考 (Thinking) / 工具执行加载态
-   */
   function detectExecutionSubstate() {
-    const hudHost = document.getElementById("gemini-watcher-hud-host");
-
-    // 1. 扫描可见的工具授权确认按钮
-    const buttons = document.querySelectorAll("button");
-    const approvalRx =
-      /^(始终允许|允许一次|允许运行|允许|Always allow|Allow once|Allow|Approve|Confirm tool)$/i;
-    for (const btn of buttons) {
-      if (hudHost && hudHost.contains(btn)) continue;
-      if (!btn || btn.disabled || btn.offsetParent === null) continue;
-      const txt = (btn.innerText || "").trim();
-      if (txt && txt.length <= 18 && approvalRx.test(txt)) {
-        return {
-          mode: "APPROVAL",
-          button: btn,
-          label: txt
-        };
-      }
+    // 1. 优先检查是否有工具授权按钮挂起
+    const approvalFound = findBestApprovalCandidate();
+    if (approvalFound && approvalFound.best) {
+      return {
+        mode: "APPROVAL",
+        button: approvalFound.best.button,
+        label: approvalFound.best.label,
+        allLabels: approvalFound.allLabels
+      };
     }
 
     // 2. 扫描 Thinking 折叠思考块与工具运行 Spinner/Progress
@@ -451,16 +645,14 @@
       return {
         mode: "TOOL_OR_THINKING",
         button: null,
-        label: hasVisibleSpinner ? "工具链/思考组件运行中" : "深度思考推演中"
+        label: hasVisibleSpinner ? "工具链/思考组件运行中" : "深度思考推演中",
+        allLabels: []
       };
     }
 
-    return { mode: "NONE", button: null, label: "" };
+    return { mode: "NONE", button: null, label: "", allLabels: [] };
   }
 
-  /**
-   * 从最新一条 model-response DOM 节点提取 4 种作用域文本（自动剔除内部 Thinking 思考草稿）
-   */
   function extractLatestScopedTexts() {
     const models = queryModelElements();
     if (!models.length) {
@@ -469,7 +661,6 @@
     const lastEl = models[models.length - 1];
     const cloneFull = lastEl.cloneNode(true);
 
-    // 剥离模型内部思考折叠块，防止思考草稿里的假设性词汇污染分支规则和完成暗号
     cloneFull
       .querySelectorAll(
         "model-thoughts, thought-view, [data-test-id*='thought' i], .thought-container"
@@ -478,7 +669,6 @@
 
     const full = (cloneFull.innerText || cloneFull.textContent || "").trim();
 
-    // 提取纯代码块文本
     const codeParts = [];
     cloneFull
       .querySelectorAll("pre, code-block, .code-block")
@@ -487,7 +677,6 @@
         if (cTxt) codeParts.push(cTxt);
       });
 
-    // 克隆并剥离所有代码块，得到纯正文结论文本
     const cloneProse = cloneFull.cloneNode(true);
     cloneProse
       .querySelectorAll("pre, code, code-block, .code-block")
@@ -504,9 +693,6 @@
     return { full, strip_code, code_only, tail_only };
   }
 
-  /**
-   * 检测最新一轮回复是否包含新生成的图像/截图产物（适配 UI / SDL2 肉眼核验铁律）
-   */
   function detectVisualArtifactInLatestTurn(fullText) {
     const models = queryModelElements();
     if (!models.length) return { found: false, summary: "" };
@@ -517,7 +703,11 @@
       const w = Math.max(img.naturalWidth || 0, img.width || 0);
       const hSize = Math.max(img.naturalHeight || 0, img.height || 0);
       const src = img.getAttribute("src") || "";
-      if ((w >= 80 && hSize >= 60) || src.startsWith("blob:") || src.startsWith("data:image/")) {
+      if (
+        (w >= 80 && hSize >= 60) ||
+        src.startsWith("blob:") ||
+        src.startsWith("data:image/")
+      ) {
         return {
           found: true,
           summary: `回复内嵌渲染图像 (${w || "auto"}x${hSize || "auto"})`
@@ -529,10 +719,7 @@
       return { found: true, summary: "回复包含 Canvas 渲染画布" };
     }
 
-    // 匹配本地工具输出的 PNG 截图路径汇报
-    const pngMatch = (fullText || "").match(
-      /([a-zA-Z0-9_./\\:-]+\.png)\b/i
-    );
+    const pngMatch = (fullText || "").match(/([a-zA-Z0-9_./\\:-]+\.png)\b/i);
     if (
       pngMatch &&
       /(截图|渲染|画面|输出|生成|保存|核验|screenshot|rendered)/i.test(fullText)
@@ -557,7 +744,7 @@
     ];
     for (const sel of selectors) {
       const btn = document.querySelector(sel);
-      if (btn && btn.offsetParent !== null && !btn.disabled) return btn;
+      if (btn && isButtonActuallyVisible(btn)) return btn;
     }
     return null;
   }
@@ -582,7 +769,9 @@
       if (
         lastTxt.length > 0 &&
         lastTxt.length < 140 &&
-        /something went wrong|出了点问题|發生錯誤|请求失败|无法生成回复/i.test(lastTxt)
+        /something went wrong|出了点问题|發生錯誤|请求失败|无法生成回复/i.test(
+          lastTxt
+        )
       ) {
         return lastTxt;
       }
@@ -670,6 +859,10 @@
       phase: runtime.phase,
       phaseDetail: runtime.phaseDetail,
       execSubstate: runtime.execSubstate,
+      approvalCount: runtime.approvalCount,
+      lastApprovedLabel: runtime.lastApprovedLabel,
+      autoApproveTools: Boolean(config.autoApproveTools),
+      autoApprovePriority: config.autoApprovePriority || "always_first",
       reviewReason: runtime.reviewReason,
       convId: runtime.convId,
       replyCount: runtime.replyCount,
@@ -705,7 +898,7 @@
     };
   }
 
-  // ==================== 3. 输入框注入与发送控制 ====================
+  // ==================== 4. 输入框注入与发送控制 ====================
   function findEditor() {
     return document.querySelector(
       'rich-textarea div.ql-editor[contenteditable="true"], rich-textarea div[contenteditable="true"], div[role="textbox"][contenteditable="true"]'
@@ -721,7 +914,7 @@
     ];
     for (const sel of selectors) {
       const btn = document.querySelector(sel);
-      if (btn && btn.offsetParent !== null) return btn;
+      if (btn && isButtonActuallyVisible(btn)) return btn;
     }
     return null;
   }
@@ -784,11 +977,7 @@
       await new Promise((r) => setTimeout(r, 380));
 
       const sendBtn = findSendButton();
-      if (
-        sendBtn &&
-        !sendBtn.disabled &&
-        sendBtn.getAttribute("aria-disabled") !== "true"
-      ) {
+      if (sendBtn) {
         sendBtn.click();
       } else {
         editor.dispatchEvent(
@@ -829,7 +1018,7 @@
     }
   }
 
-  // ==================== 4. 人工核验检查点 (WAIT_REVIEW) 审批闭环 ====================
+  // ==================== 5. 人工核验检查点 (WAIT_REVIEW) 审批闭环 ====================
   function enterReviewCheckpoint(reason, sig) {
     clearSilenceTimer();
     runtime.reviewReason = reason;
@@ -891,7 +1080,7 @@
     }
   }
 
-  // ==================== 5. 推进决策引擎（含铁律锚点、Token归档、作用域分支与检查点） ====================
+  // ==================== 6. 推进决策引擎 ====================
   function checkStopKeywordsMatched(latestModelText) {
     if (!latestModelText) return "";
     const keywords = parseCommaTerms(config.stopKeywords);
@@ -901,9 +1090,6 @@
     return "";
   }
 
-  /**
-   * 生成下一条主线指令，并按周期配置自动附带工程铁律抬头锚点
-   */
   function resolveNextMainPrompt() {
     let basePrompt = "";
     let advanceQueueIndex = null;
@@ -927,7 +1113,6 @@
       stepLabel = `循环 ${runtime.replyCount + 1}/${config.maxReplies}`;
     }
 
-    // 周期性工程铁律抬头锚点注入 (Periodic Pinning)
     if (
       config.periodicAnchorEnabled &&
       config.periodicAnchorText &&
@@ -996,7 +1181,11 @@
   async function evaluateTurnAndAdvance() {
     runtime.silenceDeadlineAt = 0;
 
-    // 0. 单会话锁定隔离校验
+    // 优先处理可能存在的工具授权弹窗
+    if (tryPerformFastAutoApproval()) {
+      return;
+    }
+
     const lockInfo = getSessionLockStatus();
     if (!lockInfo.authorized) {
       if (config.enabled) {
@@ -1005,32 +1194,25 @@
       return;
     }
 
-    // 1. 若当前正处于人工核验挂起，严禁自动越过
     if (runtime.phase === "WAIT_REVIEW") return;
 
-    // 2. 网络在线检查
     if (!navigator.onLine || !runtime.probeOnline) {
       setPhase("NET_JITTER", "网络离线或抖动中，暂停推进等待恢复...");
       return;
     }
 
-    // 3. 检测工具权限确认弹窗 / Thinking / 工具执行态
     const sub = detectExecutionSubstate();
     runtime.execSubstate = sub.mode;
     if (sub.mode === "APPROVAL") {
-      if (
-        config.autoApproveTools &&
-        Date.now() - runtime.lastAutoApproveAt > 2000
-      ) {
-        runtime.lastAutoApproveAt = Date.now();
-        addLog("ok", `已自动点击工具授权按钮: [${sub.label}]`);
-        sub.button.click();
-        runtime.lastActivityAt = Date.now();
-        scheduleTurnEvaluation(2500);
+      if (shouldAutoApproveHere()) {
+        tryPerformFastAutoApproval();
         return;
       }
       runtime.pendingApprovalLabel = sub.label;
-      setPhase("WAIT_APPROVAL", `等待手动点击工具授权 [${sub.label}]...`);
+      setPhase(
+        "WAIT_APPROVAL",
+        `等待手动点击工具授权 [${(sub.allLabels || [sub.label]).join(" / ")}]...`
+      );
       return;
     }
 
@@ -1052,7 +1234,6 @@
     const scopedTexts = scanConversationContext();
     const latestModelText = scopedTexts.full;
 
-    // 4. 检测页面级错误横幅
     const errBanner = detectPageErrorBanner();
     const retryBtn = findRetryButton();
     if (errBanner) {
@@ -1084,13 +1265,11 @@
       return;
     }
 
-    // 确认模型完成了一轮全新回答
     runtime.lastModelSignature = sig;
     runtime.awaitingReplyForTurn = false;
     runtime.localRetryCount = 0;
     runtime.reloadCount = 0;
 
-    // 5. 若上一轮发出的是「高水位自动归档交接指令」，此时归档已完成，优雅停机！
     if (runtime.handoffSentWaitingFinal) {
       runtime.handoffSentWaitingFinal = false;
       setPhase(
@@ -1107,7 +1286,6 @@
       return;
     }
 
-    // 6. 检查全局终止关键词
     const matchedStop = checkStopKeywordsMatched(latestModelText);
     if (matchedStop) {
       setPhase("COMPLETED", `命中完成标志 "${matchedStop}"，已自动停机`);
@@ -1121,7 +1299,6 @@
       return;
     }
 
-    // 7. 检查截图/图像产物自动挂起检查点 (适配 UI / SDL2 肉眼核验铁律)
     if (
       config.pauseOnImageArtifact &&
       runtime.latestHasVisualArtifact &&
@@ -1134,7 +1311,6 @@
       return;
     }
 
-    // 8. 评估分作用域条件分支路由引擎 (Scoped Conditional Branching)
     if (config.branchingEnabled) {
       const curStepNum = (Number(config.queueIndex) || 0) + 1;
       const nextTurnNum = runtime.replyCount + 1;
@@ -1279,7 +1455,6 @@
       }
     }
 
-    // 9. 检查上下文高 Token 水位自动归档交接 (Context Handoff)
     if (
       config.tokenHandoffEnabled &&
       runtime.estTokens >= Number(config.tokenHandoffLimit || 110000)
@@ -1307,7 +1482,6 @@
       return;
     }
 
-    // 10. 检查最大推进总轮数
     if (runtime.replyCount >= Number(config.maxReplies || 25)) {
       setPhase(
         "COMPLETED",
@@ -1323,7 +1497,6 @@
       return;
     }
 
-    // 11. 未命中异常分支：重置连续修正计数，执行主线推进（自动按周期附带铁律锚点）
     runtime.consecutiveBranchHits = 0;
     runtime.lastMatchedRuleName = "";
 
@@ -1352,7 +1525,7 @@
     }
   }
 
-  // ==================== 6. 异常重试、网络恢复与失活自愈刷新 ====================
+  // ==================== 7. 异常重试、网络恢复与失活自愈刷新 ====================
   async function handleDetectedError(reason, retryBtn = null) {
     if (!isSessionAuthorized()) return;
     addLog("error", reason);
@@ -1421,6 +1594,7 @@
       snapshot: {
         reloadCount: runtime.reloadCount,
         replyCount: runtime.replyCount,
+        approvalCount: runtime.approvalCount,
         mainStepSentCount: runtime.mainStepSentCount,
         branchHitCount: runtime.branchHitCount,
         consecutiveBranchHits: runtime.consecutiveBranchHits,
@@ -1477,6 +1651,7 @@
 
     runtime.reloadCount = Number(record.reloadCount) || 1;
     runtime.replyCount = Number(record.replyCount) || 0;
+    runtime.approvalCount = Number(record.approvalCount) || 0;
     runtime.mainStepSentCount = Number(record.mainStepSentCount) || 0;
     runtime.branchHitCount = Number(record.branchHitCount) || 0;
     runtime.consecutiveBranchHits = Number(record.consecutiveBranchHits) || 0;
@@ -1531,7 +1706,7 @@
     }
   }
 
-  // ==================== 7. 监听 MAIN-World 上游流与网络事件 ====================
+  // ==================== 8. 监听 MAIN-World 上游流与网络事件 ====================
   window.addEventListener("message", (event) => {
     if (event.source !== window) return;
     const data = event.data;
@@ -1588,6 +1763,8 @@
             runtime.upstreamBytes / 1024
           ).toFixed(1)} KB, TTFB ${runtime.upstreamTtfbMs}ms)`
         );
+        // 上游流暂停/结束瞬间往往伴随工具授权卡片渲染，立即安排一次快速审批扫描
+        scheduleFastApprovalCheck(220);
         if (isSessionAuthorized()) {
           scheduleTurnEvaluation();
         } else {
@@ -1653,7 +1830,7 @@
     renderHud();
   });
 
-  // ==================== 8. Shadow DOM 悬浮可视化感知 HUD（含核验审批栏与会话锁定提示） ====================
+  // ==================== 9. Shadow DOM 悬浮可视化感知 HUD ====================
   let hudRefs = {};
   let hudCollapsed = localStorage.getItem("gw_hud_collapsed") === "1";
 
@@ -1668,7 +1845,7 @@
     style.textContent = `
       :host { all: initial; }
       .panel {
-        width: 352px;
+        width: 356px;
         background: rgba(15, 23, 42, 0.95);
         backdrop-filter: blur(12px);
         color: #e2e8f0;
@@ -1714,6 +1891,11 @@
         cursor: pointer;
       }
       .icon-btn:hover { background: rgba(148, 163, 184, 0.18); color: #fff; }
+      .icon-btn.approve-on {
+        border-color: rgba(34, 197, 94, 0.5);
+        background: rgba(21, 128, 61, 0.28);
+        color: #86efac;
+      }
       .body { padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
       .detail-bar {
         display: flex;
@@ -1727,7 +1909,6 @@
       .progress-track { height: 3px; background: rgba(148, 163, 184, 0.18); border-radius: 2px; overflow: hidden; }
       .progress-fill { height: 100%; width: 0%; background: #3b82f6; transition: width 0.25s linear; }
 
-      /* 截图/里程碑人工核验审批栏 */
       .review-box {
         display: none;
         flex-direction: column;
@@ -1838,6 +2019,28 @@
 
     const dot = h("span", { className: "dot" });
     const phaseBadge = h("span", { className: "badge" }, "PAUSED");
+
+    const approveQuickBtn = h(
+      "button",
+      {
+        className: "icon-btn approve-on",
+        title: "一键开关工具弹窗自动审批 (优先点击「始终允许」或「允许」)",
+        onClick: async (e) => {
+          e.stopPropagation();
+          const next = !config.autoApproveTools;
+          await chrome.storage.local.set({ autoApproveTools: next });
+          addLog(
+            next ? "ok" : "warn",
+            next
+              ? "已开启工具自动审批 (优先点击「始终允许」→「允许」)"
+              : "已关闭工具自动审批"
+          );
+          if (next) scheduleFastApprovalCheck(80);
+        }
+      },
+      "审批✓"
+    );
+
     const collapseBtn = h(
       "button",
       {
@@ -1877,7 +2080,7 @@
         h("span", {}, "GeminiWatcher"),
         phaseBadge
       ),
-      h("div", { className: "hdr-btns" }, sidePanelBtn, collapseBtn)
+      h("div", { className: "hdr-btns" }, approveQuickBtn, sidePanelBtn, collapseBtn)
     );
 
     const detailText = h("div", { className: "detail-text" }, "待命观察中");
@@ -1889,7 +2092,6 @@
       h("div", { className: "progress-track" }, progressFill)
     );
 
-    // 人工核验审批栏 (仅在 WAIT_REVIEW 阶段弹出)
     const reviewTitle = h(
       "div",
       { className: "review-title" },
@@ -1900,7 +2102,6 @@
       className: "review-input",
       placeholder: "若发现瑕疵，输入批注点击「打回重修」(不跳步)..."
     });
-    // 防止在输入框打字时触发外部快捷键
     reviewInput.addEventListener("keydown", (e) => e.stopPropagation());
 
     const reviewPassBtn = h(
@@ -1940,7 +2141,6 @@
         className: "btn primary",
         onClick: async () => {
           const lockInfo = getSessionLockStatus();
-          // 若当前已开启但锁定在其他窗口 -> 点击直接将锁定接管到当前会话！
           if (config.enabled && !lockInfo.authorized) {
             runtime.replyCount = 0;
             runtime.reloadCount = 0;
@@ -1996,7 +2196,7 @@
     const connMetric = h("div", { className: "metric" }, "在线");
     const connSub = h("div", { className: "sub" }, "保活锁就绪");
     const upstreamMetric = h("div", { className: "metric" }, "IDLE");
-    const upstreamSub = h("div", { className: "sub" }, "0 KB · TTFB --");
+    const upstreamSub = h("div", { className: "sub" }, "0 KB · 审批:0");
 
     const ctxMetric = h("div", { className: "metric" }, "U:0 / M:0");
     const ctxSub = h("div", { className: "sub" }, "0 字 ≈ 0 Tok");
@@ -2026,7 +2226,7 @@
         h(
           "div",
           { className: "card" },
-          h("div", { className: "card-title" }, "上游 & 执行态"),
+          h("div", { className: "card-title" }, "上游 & 自动审批"),
           upstreamMetric,
           upstreamSub
         ),
@@ -2070,6 +2270,7 @@
       panel,
       dot,
       phaseBadge,
+      approveQuickBtn,
       detailText,
       progressFill,
       reviewBox,
@@ -2091,6 +2292,9 @@
   }
 
   async function executeManualSingleStep() {
+    if (tryPerformFastAutoApproval()) {
+      return { ok: true, approved: true };
+    }
     if (runtime.phase === "WAIT_REVIEW") {
       await approveReviewAndContinue();
       return { ok: true, reviewed: true };
@@ -2240,7 +2444,15 @@
     hudRefs.phaseBadge.style.background = color;
     hudRefs.detailText.textContent = displayDetail;
 
-    // 人工核验审批栏显隐
+    // 顶部自动审批快捷开关指示器
+    const approveActiveHere = shouldAutoApproveHere();
+    hudRefs.approveQuickBtn.textContent = config.autoApproveTools
+      ? `审批✓(${runtime.approvalCount})`
+      : "审批×";
+    hudRefs.approveQuickBtn.className = approveActiveHere
+      ? "icon-btn approve-on"
+      : "icon-btn";
+
     if (displayPhase === "WAIT_REVIEW") {
       hudRefs.reviewBox.style.display = "flex";
       hudRefs.reviewTitle.textContent = `🔍 ${
@@ -2250,7 +2462,6 @@
       hudRefs.reviewBox.style.display = "none";
     }
 
-    // 进度条：区分静默确认倒计时 vs 分级看门狗（普通 75s / 工具思考 360s）
     if (runtime.silenceDeadlineAt > Date.now() && lockInfo.authorized) {
       const total = Math.max(1500, Number(config.silenceMs) || 3500);
       const remain = Math.max(0, runtime.silenceDeadlineAt - Date.now());
@@ -2279,7 +2490,6 @@
       hudRefs.progressFill.style.width = "0%";
     }
 
-    // 主按钮文案：支持一键接管锁定到本会话
     if (!config.enabled) {
       hudRefs.toggleBtn.textContent = config.lockToSession
         ? "锁定本页并启动"
@@ -2309,7 +2519,7 @@
     ].join(" ");
     hudRefs.connSub.textContent = locks;
 
-    // 2. 上游与执行子状态
+    // 2. 上游与自动审批遥测
     const upCode = runtime.upstreamHttpStatus
       ? `(${runtime.upstreamHttpStatus})`
       : "";
@@ -2329,8 +2539,12 @@
         ? "#fbbf24"
         : "#f1f5f9";
     const kb = (runtime.upstreamBytes / 1024).toFixed(1);
-    const ttfb = runtime.upstreamTtfbMs ? `${runtime.upstreamTtfbMs}ms` : "--";
-    hudRefs.upstreamSub.textContent = `${kb} KB · TTFB ${ttfb}`;
+    const prioLabel = config.autoApproveTools
+      ? (config.autoApprovePriority || "always_first") === "always_first"
+        ? `始终优先(${runtime.approvalCount})`
+        : `单次优先(${runtime.approvalCount})`
+      : "审批已关";
+    hudRefs.upstreamSub.textContent = `${kb}KB · ${prioLabel}`;
 
     // 3. 上下文与归档水位
     hudRefs.ctxMetric.textContent = `U:${runtime.userTurns} / M:${runtime.modelTurns} 轮`;
@@ -2389,12 +2603,20 @@
       runtime.latestModelPreview || "暂无模型回复内容...";
   }
 
-  // ==================== 9. DOM MutationObserver & 分级超时看门狗循环 ====================
+  // ==================== 10. DOM MutationObserver & 分级超时看门狗循环 ====================
   function startDomObserver() {
     const hostEl = document.getElementById("gemini-watcher-hud-host");
     const observer = new MutationObserver((mutations) => {
       if (hostEl && mutations.every((m) => hostEl.contains(m.target))) return;
       runtime.lastMutationAt = Date.now();
+
+      // 只要有新元素挂载（例如工具授权卡片或 CDK 弹窗），立即在 180ms 后触发一次极速自动审批扫描（支持手动对话模式）
+      if (
+        shouldAutoApproveHere() &&
+        mutations.some((m) => m.addedNodes && m.addedNodes.length > 0)
+      ) {
+        scheduleFastApprovalCheck(180);
+      }
 
       if (!isSessionAuthorized()) return;
 
@@ -2428,7 +2650,11 @@
       tickCounter += 1;
       scanConversationContext();
 
-      // 实时刷新思考/工具/审批子状态
+      // 每秒兜底执行一次授权弹窗扫描（即使未开启自动追问，在手动模式下也能自动点始终允许/允许）
+      if (shouldAutoApproveHere()) {
+        tryPerformFastAutoApproval();
+      }
+
       const sub = detectExecutionSubstate();
       runtime.execSubstate = sub.mode;
 
@@ -2441,39 +2667,38 @@
 
       const authorized = isSessionAuthorized();
 
-      // 若检测到工具权限确认按钮挂起：豁免超时刷新并发送一次桌面提醒
       if (authorized && sub.mode === "APPROVAL") {
         runtime.lastActivityAt = Date.now();
-        if (config.autoApproveTools && Date.now() - runtime.lastAutoApproveAt > 2000) {
-          runtime.lastAutoApproveAt = Date.now();
-          addLog("ok", `已自动点击工具授权按钮: [${sub.label}]`);
-          sub.button.click();
+        if (shouldAutoApproveHere()) {
+          tryPerformFastAutoApproval();
         } else {
+          const allText = (sub.allLabels || [sub.label]).join(" / ");
           if (runtime.phase !== "WAIT_APPROVAL") {
-            setPhase("WAIT_APPROVAL", `等待点击工具授权 [${sub.label}] (已暂停超时刷新)`);
+            setPhase(
+              "WAIT_APPROVAL",
+              `等待点击工具授权 [${allText}] (已暂停超时刷新)`
+            );
           }
-          const notifySig = `${runtime.userTurns}:${sub.label}`;
+          const notifySig = `${runtime.userTurns}:${allText}`;
           if (runtime.lastApprovalNotifiedSig !== notifySig) {
             runtime.lastApprovalNotifiedSig = notifySig;
-            addLog("warn", `检测到工具授权挂起 [${sub.label}]，等待人工确认`);
+            addLog("warn", `检测到工具授权挂起 [${allText}]，等待人工确认`);
             chrome.runtime.sendMessage({
               type: "NOTIFY_EVENT",
               title: "工具调用等待权限确认",
-              message: `Gemini 页面正等待点击「${sub.label}」，看门狗已自动暂停刷新计时。`
+              message: `Gemini 页面正等待点击「${allText}」，看门狗已自动暂停刷新计时。`
             });
           }
         }
         renderHud();
         return;
       } else if (runtime.phase === "WAIT_APPROVAL" && sub.mode !== "APPROVAL") {
-        // 用户刚刚手动点击了允许按钮，自动恢复监控状态！
         addLog("ok", "工具授权已完成，恢复自动推进监控");
         runtime.lastActivityAt = Date.now();
         setPhase("THINKING", "工具已授权执行中...");
         scheduleTurnEvaluation(2500);
       }
 
-      // 分级失活看门狗：仅对已授权绑定的主会话生效，且排除人工核验与审批状态
       if (
         authorized &&
         runtime.phase !== "NET_JITTER" &&
@@ -2517,9 +2742,24 @@
     }, 1000);
   }
 
-  // ==================== 10. 配置同步与外部命令监听 ====================
+  // ==================== 11. 配置同步与外部命令监听 ====================
   function initConfigSync() {
-    chrome.storage.local.get(DEFAULT_CONFIG, async (saved) => {
+    chrome.storage.local.get(null, async (rawSaved) => {
+      const saved = rawSaved || {};
+      // 平滑升级迁移：若旧版本存储尚未迁移 v1.2.1 自动审批默认开启策略，立即开启并写回
+      if (!saved.migratedV121AutoApprove) {
+        saved.autoApproveTools = true;
+        saved.autoApprovePriority = "always_first";
+        saved.autoApproveWhenPaused = true;
+        saved.migratedV121AutoApprove = true;
+        chrome.storage.local.set({
+          autoApproveTools: true,
+          autoApprovePriority: "always_first",
+          autoApproveWhenPaused: true,
+          migratedV121AutoApprove: true
+        });
+      }
+
       config = {
         ...DEFAULT_CONFIG,
         ...saved,
@@ -2547,9 +2787,19 @@
           setPhase("OBSERVE_ONLY", lockInfo.reason);
         }
       } else {
-        setPhase("PAUSED", "监控已暂停（遥测面板仍实时更新）");
+        setPhase(
+          "PAUSED",
+          config.autoApproveTools && config.autoApproveWhenPaused
+            ? "自动追问已暂停（工具弹窗自动审批仍守护中）"
+            : "监控已暂停（遥测面板仍实时更新）"
+        );
       }
       renderHud();
+
+      // 页面初始化完成后立即检查当前是否已有待点击的「始终允许 / 允许」按钮
+      if (shouldAutoApproveHere()) {
+        scheduleFastApprovalCheck(300);
+      }
 
       await attemptPostReloadRecovery();
       if (isSessionAuthorized() && runtime.phase === "IDLE") {
@@ -2564,9 +2814,18 @@
         }
       }
 
+      if (changes.autoApproveTools && config.autoApproveTools) {
+        scheduleFastApprovalCheck(100);
+      }
+
       const authorized = isSessionAuthorized();
 
-      if (changes.audioKeepAlive || changes.boundTabId || changes.boundConvId || changes.lockToSession) {
+      if (
+        changes.audioKeepAlive ||
+        changes.boundTabId ||
+        changes.boundConvId ||
+        changes.lockToSession
+      ) {
         if (authorized && config.audioKeepAlive) ensureSilentAudioKeepAlive();
         else stopSilentAudioKeepAlive();
       }
@@ -2590,8 +2849,13 @@
           clearSilenceTimer();
           runtime.awaitingReplyForTurn = false;
           stopSilentAudioKeepAlive();
-          addLog("warn", "已暂停自动推进");
-          setPhase("PAUSED", "自动推进已暂停");
+          addLog("warn", "已暂停自动追问");
+          setPhase(
+            "PAUSED",
+            config.autoApproveTools && config.autoApproveWhenPaused
+              ? "自动追问已暂停（工具弹窗自动审批仍守护中）"
+              : "自动推进已暂停"
+          );
         }
       }
       renderHud();
@@ -2626,6 +2890,7 @@
 
       if (msg.action === "RESET_COUNTERS") {
         runtime.replyCount = 0;
+        runtime.approvalCount = 0;
         runtime.mainStepSentCount = 0;
         runtime.reloadCount = 0;
         runtime.localRetryCount = 0;
@@ -2635,7 +2900,7 @@
         runtime.lastMatchedRuleName = "";
         runtime.awaitingReplyForTurn = false;
         runtime.lastModelSignature = "";
-        addLog("info", "已重置轮次、分支修正与归档状态");
+        addLog("info", "已重置轮次、审批计数与分支状态");
         renderHud();
         sendResponse({ ok: true });
         return false;
@@ -2657,7 +2922,7 @@
   acquireWebLock();
   acquireScreenWakeLock();
   connectBackgroundPort();
-  addLog("info", "GeminiWatcher v1.2 引擎已挂载");
+  addLog("info", "GeminiWatcher v1.2.1 已挂载 (自动审批优先「始终允许」)");
   initConfigSync();
   startDomObserver();
   startLifecycleTicker();

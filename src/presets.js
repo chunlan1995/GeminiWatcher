@@ -1,5 +1,5 @@
 /**
- * GeminiWatcher v1.2 Shared Presets, Defaults & Scoped Branching Engine
+ * GeminiWatcher v1.2.1 Shared Presets, Priority Auto-Approval Classifier & Scoped Branching Engine
  * 同时供 Service Worker (background.js)、Content Script (content.js) 与控制台 (popup.js) 复用。
  */
 (() => {
@@ -155,7 +155,10 @@
         "当前会话上下文已接近长程阈值（约 {{tokens}} Tokens）。请暂停新功能展开，立即汇总已完成模块、当前构建状态、未决问题与下一步精确入口（当前队列第 {{step}} 步），生成一份可直接复制到新窗口冷启动的交接摘要。",
       stopKeywords: "[TASK_DONE], [全部完成]",
       stalledSec: 75,
-      toolStalledSec: 300
+      toolStalledSec: 300,
+      autoApproveTools: true,
+      autoApprovePriority: "always_first",
+      autoApproveWhenPaused: true
     },
     gms_v95_m0: {
       id: "gms_v95_m0",
@@ -179,7 +182,10 @@
         "【上下文高水位自动归档交接（当前约 {{tokens}} Tokens，处于队列第 {{step}} 步）】\n请立即暂停开启新改动，执行阶段归档：\n1. 将当前 M0 已清理的代码模块、Windows x64 构建状态、SDL2 渲染基线与 Kinoko 真服握手进展精确同步写入 `AGENTS.md`；\n2. 在回复中输出一份精简的新会话冷启动交接单（含已完成项、当前未决阻塞点、下一窗口首条执行指令），以便新开纯净窗口无缝续接。",
       stopKeywords: "[M0_DONE], [TASK_DONE], [全部完成]",
       stalledSec: 75,
-      toolStalledSec: 420
+      toolStalledSec: 420,
+      autoApproveTools: true,
+      autoApprovePriority: "always_first",
+      autoApproveWhenPaused: true
     }
   };
 
@@ -209,7 +215,10 @@
     maxReplies: 25,
     stalledSec: 75,
     toolStalledSec: 360,
-    autoApproveTools: false,
+    autoApproveTools: true,
+    autoApprovePriority: "always_first", // "always_first" | "once_first"
+    autoApproveWhenPaused: true,
+    migratedV121AutoApprove: true,
     hardFreezeSec: 45,
     retryBeforeReload: 1,
     maxReloads: 5,
@@ -217,6 +226,59 @@
     autoReloadOnStall: true,
     notifyOnEvents: true
   };
+
+  /**
+   * 工具授权弹窗按钮文本分类与优先级打分器
+   * 确保同屏同时存在 [拒绝] [允许] [始终允许] 时，无论 DOM 先后顺序如何，严格按优先级选出最优按钮：
+   * - always_first (默认): 始终允许 (300) > 允许 (200) > 允许一次 (100)
+   * - once_first:          允许一次 (300) > 允许 (200) > 始终允许 (100)
+   */
+  const NEGATIVE_APPROVAL_RX =
+    /(不|拒|取消|禁|关闭|移除|删除|撤销|don't|dont|deny|reject|cancel|decline|never|revoke|remove|block|disable)/i;
+
+  const TIER_ALWAYS_RX =
+    /^(始终允许|始終允許|总是允许|總是允許|一直允许|一律允许|始终批准|总是批准|always\s+allow|allow\s+always|always\s+approve)(?:此工具|此操作|该工具|运行|执行|\s+this(?:\s+tool|\s+action)?)?$/i;
+
+  const TIER_ALLOW_RX =
+    /^(允许|允許|允许运行|允許執行|允许执行|允许此操作|允许此工具|允许并继续|确认允许|批准|allow|approve|allow\s+tool|allow\s+action|allow\s+execution|run\s+tool)$/i;
+
+  const TIER_ONCE_RX =
+    /^(允许一次|允許一次|仅允许一次|僅允許一次|仅本次允许|僅本次允許|本次允许|allow\s+once|allow\s+this\s+time|approve\s+once|allow\s+one\s+time)$/i;
+
+  function classifyApprovalLabel(rawLabel, priorityMode = "always_first") {
+    const clean = String(rawLabel || "")
+      .replace(/[\u200B-\u200D\uFEFF]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+
+    if (!clean || clean.length > 28) return null;
+    if (NEGATIVE_APPROVAL_RX.test(clean)) return null;
+
+    let tier = "";
+    if (TIER_ALWAYS_RX.test(clean)) {
+      tier = "always";
+    } else if (TIER_ALLOW_RX.test(clean)) {
+      tier = "allow";
+    } else if (TIER_ONCE_RX.test(clean)) {
+      tier = "once";
+    } else {
+      return null;
+    }
+
+    let score = 0;
+    if (priorityMode === "once_first") {
+      score = tier === "once" ? 300 : tier === "allow" ? 200 : 100;
+    } else {
+      // 默认 always_first：严格优先「始终允许」，若无则「允许」，再其次「允许一次」
+      score = tier === "always" ? 300 : tier === "allow" ? 200 : 100;
+    }
+
+    return {
+      tier,
+      score,
+      label: clean
+    };
+  }
 
   function parseCommaTerms(raw) {
     if (!raw || !String(raw).trim()) return [];
@@ -268,9 +330,6 @@
     );
   }
 
-  /**
-   * 评估上游文本（分作用域：full / strip_code / code_only / tail_only）与负向豁免词
-   */
   function evaluateScopedBranchRules(scopedTexts, rules, stepNum = 1, turnNum = 1) {
     const exempted = [];
     const regexErrors = [];
@@ -293,7 +352,6 @@
 
       if (!targetText) continue;
 
-      // 1. 负向豁免词检查（如果回复中已经包含“编译通过 / 0 Error(s)”等成功结论，则跳过此报错规则）
       if (rule.excludePattern && String(rule.excludePattern).trim()) {
         const exRaw = String(rule.excludePattern).trim();
         let exemptedBy = "";
@@ -316,7 +374,6 @@
         }
       }
 
-      // 2. 在目标作用域文本内执行正向匹配
       const matchType = rule.matchType || "keywords";
       const targetLower = targetText.toLowerCase();
       let hit = null;
@@ -408,9 +465,6 @@
     return { match: null, exempted, regexErrors };
   }
 
-  /**
-   * 纯文本回退作用域切分（供沙盒测试器对粘贴文本模拟 strip_code / code_only / tail_only）
-   */
   function buildScopedTextsFromRawMarkdown(rawText) {
     const full = (rawText || "").trim();
     const codeBlocks = [];
@@ -431,6 +485,7 @@
     GMS_V95_M0_BRANCH_RULES,
     BUILTIN_PRESETS,
     DEFAULT_CONFIG,
+    classifyApprovalLabel,
     parseCommaTerms,
     compileSafeRegex,
     renderTemplateVars,

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "GeminiWatcher - Anti-Sleep & Autonomous Session Driver",
-  "version": "1.2.0",
-  "description": "防止 Gemini 标签页休眠、单会话锁定隔离、工具/思考态分级看门狗、作用域分支路由、截图人工核验检查点与 M0 工程铁律守卫插件。",
+  "version": "1.2.1",
+  "description": "防止 Gemini 标签页休眠、工具弹窗优先自动审批(始终允许/允许)、单会话锁定、分级看门狗、作用域分支路由与 M0 工程铁律守卫插件。",
   "permissions": [
     "storage",
     "tabs",
@@ -18,7 +18,7 @@
   },
   "action": {
     "default_popup": "src/popup.html",
-    "default_title": "GeminiWatcher v1.2 控制台"
+    "default_title": "GeminiWatcher v1.2.1 控制台"
   },
   "side_panel": {
     "default_path": "src/popup.html"
