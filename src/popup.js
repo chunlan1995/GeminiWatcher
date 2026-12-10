@@ -433,6 +433,10 @@ function loadForm() {
     document.getElementById("maxReplies").value = cfg.maxReplies || 25;
     document.getElementById("stalledSec").value = cfg.stalledSec || 75;
     document.getElementById("toolStalledSec").value = cfg.toolStalledSec || 360;
+    document.getElementById("compactingStalledSec").value =
+      cfg.compactingStalledSec || 240;
+    document.getElementById("maxDeadlockStrikes").value =
+      cfg.maxDeadlockStrikes || 2;
     document.getElementById("audioKeepAlive").checked =
       cfg.audioKeepAlive !== false;
     document.getElementById("autoReloadOnStall").checked =
@@ -500,6 +504,14 @@ function buildFormPatch() {
     toolStalledSec: Math.max(
       60,
       Number(document.getElementById("toolStalledSec").value) || 360
+    ),
+    compactingStalledSec: Math.max(
+      90,
+      Number(document.getElementById("compactingStalledSec").value) || 240
+    ),
+    maxDeadlockStrikes: Math.max(
+      1,
+      Math.min(5, Number(document.getElementById("maxDeadlockStrikes").value) || 2)
     ),
     audioKeepAlive: document.getElementById("audioKeepAlive").checked,
     autoReloadOnStall: document.getElementById("autoReloadOnStall").checked,
@@ -569,6 +581,8 @@ async function pollTelemetry() {
     const subInfo =
       t.execSubstate === "APPROVAL_BLOCKED"
         ? " [🛑高危拦截]"
+        : t.execSubstate === "COMPACTING"
+        ? " [压缩上下文]"
         : t.execSubstate === "TOOL_OR_THINKING"
         ? " [思考/工具]"
         : "";
@@ -593,6 +607,19 @@ async function pollTelemetry() {
 
     document.getElementById("livePreview").textContent =
       t.latestModelPreview || "暂无模型回复摘要...";
+
+    const dlBox = document.getElementById("remoteDeadlockBox");
+    if (t.phase === "DEADLOCKED") {
+      dlBox.style.display = "flex";
+      document.getElementById("remoteDeadlockTitle").textContent = `🚨 会话死锁熔断 (连续 ${
+        t.deadlockStrikes || 2
+      } 次零进展)`;
+      document.getElementById("remoteDeadlockDesc").textContent =
+        t.deadlockReason ||
+        "继续等待或刷新当前会话无效，建议复制续接单并在新会话继续。";
+    } else {
+      dlBox.style.display = "none";
+    }
 
     const revBox = document.getElementById("remoteReviewBox");
     if (t.phase === "WAIT_REVIEW") {
@@ -706,6 +733,44 @@ document.addEventListener("DOMContentLoaded", () => {
       };
       reader.readAsText(file);
       e.target.value = "";
+    });
+
+  document
+    .getElementById("remoteCopyHandoffBtn")
+    .addEventListener("click", async () => {
+      const res = await chrome.runtime.sendMessage({
+        type: "DISPATCH_TO_GEMINI_TAB",
+        payload: { action: "GET_DEADLOCK_HANDOFF" }
+      });
+      const text = res && res.ok && res.resp && res.resp.text;
+      if (text) {
+        try {
+          await navigator.clipboard.writeText(text);
+          showToast("已复制死锁续接摘要，可直接粘贴到新会话");
+        } catch (_) {
+          showToast("剪贴板写入失败，请直接在页面 HUD 复制", "#fbbf24");
+        }
+      } else {
+        showToast("未能获取续接摘要", "#f87171");
+      }
+    });
+
+  document
+    .getElementById("remoteNewSessionBtn")
+    .addEventListener("click", async () => {
+      await chrome.runtime.sendMessage({ type: "OPEN_NEW_GEMINI_SESSION" });
+      showToast("已打开新的干净 Gemini 会话标签页");
+    });
+
+  document
+    .getElementById("remoteClearDeadlockBtn")
+    .addEventListener("click", async () => {
+      await chrome.runtime.sendMessage({
+        type: "DISPATCH_TO_GEMINI_TAB",
+        payload: { action: "CLEAR_DEADLOCK" }
+      });
+      showToast("已解除死锁标记", "#fbbf24");
+      pollTelemetry();
     });
 
   document

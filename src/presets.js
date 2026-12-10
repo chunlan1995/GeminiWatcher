@@ -1,5 +1,5 @@
 /**
- * GeminiWatcher v1.2.2 Shared Presets, Priority Auto-Approval Classifier, Blacklist Guard & Scoped Branching Engine
+ * GeminiWatcher v1.2.3 Shared Presets, Priority Auto-Approval Classifier, Blacklist Guard & Scoped Branching Engine
  * 同时供 Service Worker (background.js)、Content Script (content.js) 与控制台 (popup.js) 复用。
  */
 (() => {
@@ -225,6 +225,9 @@
     maxReplies: 25,
     stalledSec: 75,
     toolStalledSec: 360,
+    compactingStalledSec: 240,
+    maxDeadlockStrikes: 2,
+    reloadCooldownSec: 25,
     autoApproveTools: true,
     autoApprovePriority: "always_first", // "always_first" | "once_first"
     autoApproveWhenPaused: true,
@@ -232,6 +235,7 @@
     autoApproveBlacklist: DEFAULT_APPROVAL_BLACKLIST_GENERAL,
     migratedV121AutoApprove: true,
     migratedV122Blacklist: true,
+    migratedV123DeadlockCompaction: true,
     hardFreezeSec: 45,
     retryBeforeReload: 1,
     maxReloads: 5,
@@ -539,6 +543,26 @@
     return { full, strip_code, code_only, tail_only };
   }
 
+  const COMPACTION_STATUS_RX =
+    /(?:compacting|summarizing|condensing|optimizing)\s+(?:the\s+)?(?:conversation|context|chat|history|memory|session)|compacting\.{2,}|resuming\s+from\s+(?:a\s+)?compaction|(?:正在|开始)?\s*(?:压缩|精简|整理|汇总|摘要|优化)\s*(?:对话|会话|聊天|上下文|历史)|上下文\s*(?:压缩|精简|整理)\s*中|壓縮上下文|正在壓縮|精簡上下文|整理上下文/i;
+
+  const ERROR_BANNER_RX =
+    /something went wrong|an error occurred|network error|request failed|failed to generate|rate limit|quota exceeded|出了点问题|發生錯誤|请求失败|无法生成回复|网络异常|網路異常|连接中断|連線中斷/i;
+
+  function detectCompactionText(rawText) {
+    const clean = String(rawText || "").replace(/\s+/g, " ").trim();
+    if (!clean || clean.length > 600) return "";
+    const m = COMPACTION_STATUS_RX.exec(clean);
+    return m ? m[0].slice(0, 60) : "";
+  }
+
+  function isErrorBannerText(rawText) {
+    const clean = String(rawText || "").replace(/\s+/g, " ").trim();
+    if (!clean || clean.length > 260) return false;
+    if (COMPACTION_STATUS_RX.test(clean)) return false;
+    return ERROR_BANNER_RX.test(clean);
+  }
+
   globalThis.GW_SHARED = {
     DEFAULT_APPROVAL_BLACKLIST_GENERAL,
     DEFAULT_APPROVAL_BLACKLIST_M0,
@@ -552,6 +576,8 @@
     compileSafeRegex,
     renderTemplateVars,
     evaluateScopedBranchRules,
-    buildScopedTextsFromRawMarkdown
+    buildScopedTextsFromRawMarkdown,
+    detectCompactionText,
+    isErrorBannerText
   };
 })();

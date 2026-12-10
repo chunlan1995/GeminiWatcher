@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <title>GeminiWatcher v1.2.2 控制台</title>
+  <title>GeminiWatcher v1.2.3 控制台</title>
   <style>
     :root {
       color-scheme: dark;
@@ -91,6 +91,16 @@
       gap: 6px;
       background: rgba(120, 53, 15, 0.35);
       border: 1px solid #f59e0b;
+      border-radius: 8px;
+      padding: 8px;
+      margin-bottom: 10px;
+    }
+    .deadlock-remote-box {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      background: rgba(136, 19, 55, 0.42);
+      border: 1px solid #f43f5e;
       border-radius: 8px;
       padding: 8px;
       margin-bottom: 10px;
@@ -293,7 +303,7 @@
 <body>
   <div class="top-bar">
     <div class="title">
-      <span>GeminiWatcher v1.2.2</span>
+      <span>GeminiWatcher v1.2.3</span>
       <span id="livePhase" class="pill">未连接</span>
     </div>
     <button id="openSidePanelBtn" class="mini-btn">侧边栏常驻</button>
@@ -315,6 +325,17 @@
       <div class="live-item"><span>自动审批: </span><strong id="liveApproval" style="color:#4ade80;">0 次</strong></div>
     </div>
     <div id="livePreview" class="live-preview">等待上游回复遥测...</div>
+  </div>
+
+  <!-- 会话死锁熔断一键续接框 -->
+  <div id="remoteDeadlockBox" class="deadlock-remote-box">
+    <div id="remoteDeadlockTitle" style="font-size:11.5px;font-weight:700;color:#fda4af;">🚨 会话疑似死锁，已停止自动刷新与推进</div>
+    <div id="remoteDeadlockDesc" style="font-size:11px;color:#ffe4e6;line-height:1.35;"></div>
+    <div style="display:flex;gap:6px;">
+      <button type="button" id="remoteCopyHandoffBtn" class="primary">📋 复制续接单</button>
+      <button type="button" id="remoteNewSessionBtn" style="background:#0f766e;border-color:#14b8a6;color:#fff;">✨ 新建干净会话</button>
+      <button type="button" id="remoteClearDeadlockBtn">↻ 解除</button>
+    </div>
   </div>
 
   <!-- 远程人工核验审批框 -->
@@ -499,6 +520,14 @@
     <div class="field">
       <label for="toolStalledSec">思考/工具编译超时 (秒)</label>
       <input type="number" id="toolStalledSec" min="60" step="30" />
+    </div>
+    <div class="field">
+      <label for="compactingStalledSec">上下文压缩保护 (秒)</label>
+      <input type="number" id="compactingStalledSec" min="90" step="30" />
+    </div>
+    <div class="field">
+      <label for="maxDeadlockStrikes">零进展死锁熔断 (次)</label>
+      <input type="number" id="maxDeadlockStrikes" min="1" max="5" step="1" />
     </div>
   </div>
 
