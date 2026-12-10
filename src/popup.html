@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <title>GeminiWatcher v1.2.3 控制台</title>
+  <title>GeminiWatcher v1.2.4 控制台</title>
   <style>
     :root {
       color-scheme: dark;
@@ -303,7 +303,7 @@
 <body>
   <div class="top-bar">
     <div class="title">
-      <span>GeminiWatcher v1.2.3</span>
+      <span>GeminiWatcher v1.2.4</span>
       <span id="livePhase" class="pill">未连接</span>
     </div>
     <button id="openSidePanelBtn" class="mini-btn">侧边栏常驻</button>
@@ -341,10 +341,12 @@
   <!-- 远程人工核验审批框 -->
   <div id="remoteReviewBox" class="review-remote-box">
     <div id="remoteReviewTitle" style="font-size:11.5px;font-weight:700;color:#fcd34d;">🔍 待人工核验截图或里程碑</div>
-    <input type="text" id="remoteReviewNote" placeholder="输入像素/对齐/封包瑕疵批注以原地打回重修..." style="background:#0f172a;font-size:11.5px;" />
+    <div id="remoteReviewExcerpt" style="font-size:11px;color:#fef3c7;background:rgba(15,23,42,0.65);border:1px solid rgba(245,158,11,0.3);border-radius:6px;padding:5px 7px;max-height:76px;overflow-y:auto;line-height:1.4;white-space:pre-wrap;display:none;"></div>
+    <input type="text" id="remoteReviewNote" placeholder="可选：输入核验确认说明或打回重修批注..." style="background:#0f172a;font-size:11.5px;" />
     <div style="display:flex;gap:6px;">
-      <button type="button" id="remoteApproveBtn" style="background:#15803d;border-color:#22c55e;color:#fff;">✓ 核验通过 · 继续</button>
-      <button type="button" id="remoteRejectBtn" style="background:#b45309;border-color:#f59e0b;color:#fff;">✕ 打回重修 (不跳步)</button>
+      <button type="button" id="remoteApproveBtn" style="background:#15803d;border-color:#22c55e;color:#fff;">✓ 确认继续</button>
+      <button type="button" id="remoteRejectBtn" style="background:#b45309;border-color:#f59e0b;color:#fff;">✕ 打回重修</button>
+      <button type="button" id="remoteOpenModalBtn" style="flex:0 0 auto;padding:5px 8px;">🪟 弹窗</button>
     </div>
   </div>
 
@@ -375,6 +377,32 @@
         <textarea id="autoApproveBlacklist" rows="2" style="background:#0f172a;font-size:11px;padding:5px 7px;" placeholder="逗号或换行分隔高危词/正则，如: delete_file, 删除, 覆盖, rm -rf, D:\BlueMS"></textarea>
         <div class="hint">当授权弹窗卡片描述中命中任一词条或 <code>/正则/i</code> 时，立即中止自动点击并推送高优告警。</div>
       </div>
+    </div>
+  </div>
+
+  <!-- 自动挂载 @工具 / MCP 扩展专区 -->
+  <div style="background:rgba(30,58,138,0.22);border:1px solid rgba(96,165,250,0.42);border-radius:10px;padding:9px 10px;margin-bottom:8px;">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+      <label for="autoMountToolsEnabled" style="font-weight:700;color:#93c5fd;font-size:12px;">🔗 自动挂载 @工具 / MCP 扩展</label>
+      <input type="checkbox" id="autoMountToolsEnabled" />
+    </div>
+    <div id="autoMountToolsWrap">
+      <div class="field" style="margin-bottom:6px;">
+        <label for="autoMountToolsList" style="font-size:11px;color:#cbd5e1;">每轮需要挂载的工具名 (逗号或换行分隔，可带或不带 @)</label>
+        <textarea id="autoMountToolsList" rows="2" style="background:#0f172a;font-size:11px;padding:5px 7px;" placeholder="例如: GitHub MCP Server&#10;或每行一个: Google Drive"></textarea>
+      </div>
+      <div class="field" style="margin-bottom:6px;">
+        <label for="autoMountToolsScope" style="font-size:11px;color:#cbd5e1;">挂载时机</label>
+        <select id="autoMountToolsScope" style="background:#0f172a;padding:5px 7px;font-size:11.5px;">
+          <option value="every_turn">每轮自动挂载 (每次发送前自动附加 @工具)</option>
+          <option value="first_turn_only">仅新会话首轮挂载 (已有对话轮次不重复附加)</option>
+        </select>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;">
+        <label for="autoMountPrefillManual" style="font-size:11px;color:#cbd5e1;">手动对话时自动预填 @工具到空输入框 (每轮仅填一次)</label>
+        <input type="checkbox" id="autoMountPrefillManual" />
+      </div>
+      <div class="hint">自动触发 Gemini 原生 <code>@</code> 提及菜单点选对应工具（无菜单时自动回退文本 <code>@工具名</code> 前缀），无需每轮手动输入。</div>
     </div>
   </div>
 
@@ -436,6 +464,21 @@
   <div class="switch-row">
     <label for="branchingEnabled">启用分作用域条件分支路由</label>
     <input type="checkbox" id="branchingEnabled" />
+  </div>
+  <div class="switch-row">
+    <label for="pauseOnUserVerification" style="color:#fde68a;font-weight:600;">🔍 上下文提示用户核验/确认时自动暂停并弹窗</label>
+    <input type="checkbox" id="pauseOnUserVerification" />
+  </div>
+  <div id="userVerificationWrap" style="margin-bottom:8px;padding:7px 8px;border-radius:8px;background:rgba(120,53,15,0.22);border:1px solid rgba(245,158,11,0.35);">
+    <div class="switch-row" style="margin-bottom:6px;background:transparent;border:none;padding:0;">
+      <label for="reviewModalPopupEnabled" style="font-size:11px;color:#fef3c7;">暂停时自动弹出页面居中核验提示框</label>
+      <input type="checkbox" id="reviewModalPopupEnabled" />
+    </div>
+    <div class="field" style="margin-bottom:0;">
+      <label for="userVerificationKeywords" style="font-size:11px;color:#fcd34d;">核验触发词 / 正则 (逗号或换行分隔)</label>
+      <textarea id="userVerificationKeywords" rows="2" style="background:#0f172a;font-size:11px;padding:5px 7px;" placeholder="请核验, 请确认, 请肉眼核验, [WAIT_REVIEW], please verify..."></textarea>
+      <div class="hint">自动扫描模型回复末尾正文（已剥离代码块），命中即暂停推进并弹窗等待你处理确认。</div>
+    </div>
   </div>
   <div class="switch-row">
     <label for="pauseOnImageArtifact">检测到回复含新渲染图像/PNG截图时自动挂起核验</label>

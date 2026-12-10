@@ -3,6 +3,7 @@ const {
   DEFAULT_CONFIG,
   GENERAL_BRANCH_RULES,
   DEFAULT_APPROVAL_BLACKLIST_GENERAL,
+  DEFAULT_USER_VERIFICATION_KEYWORDS,
   parseCommaTerms,
   evaluateScopedBranchRules,
   buildScopedTextsFromRawMarkdown
@@ -44,6 +45,14 @@ function syncSectionVisibility() {
     : "none";
   document.getElementById("blacklistFieldWrap").style.display =
     document.getElementById("autoApproveBlacklistEnabled").checked
+      ? "block"
+      : "none";
+  document.getElementById("userVerificationWrap").style.display =
+    document.getElementById("pauseOnUserVerification").checked
+      ? "block"
+      : "none";
+  document.getElementById("autoMountToolsWrap").style.display =
+    document.getElementById("autoMountToolsEnabled").checked
       ? "block"
       : "none";
 }
@@ -369,6 +378,34 @@ function applyPresetObjectToForm(preset) {
     document.getElementById("autoApproveBlacklist").value =
       preset.autoApproveBlacklist;
   }
+  if (typeof preset.pauseOnUserVerification === "boolean") {
+    document.getElementById("pauseOnUserVerification").checked =
+      preset.pauseOnUserVerification;
+  }
+  if (typeof preset.reviewModalPopupEnabled === "boolean") {
+    document.getElementById("reviewModalPopupEnabled").checked =
+      preset.reviewModalPopupEnabled;
+  }
+  if (typeof preset.userVerificationKeywords === "string") {
+    document.getElementById("userVerificationKeywords").value =
+      preset.userVerificationKeywords;
+  }
+  if (typeof preset.autoMountToolsEnabled === "boolean") {
+    document.getElementById("autoMountToolsEnabled").checked =
+      preset.autoMountToolsEnabled;
+  }
+  if (typeof preset.autoMountToolsList === "string") {
+    document.getElementById("autoMountToolsList").value =
+      preset.autoMountToolsList;
+  }
+  if (preset.autoMountToolsScope) {
+    document.getElementById("autoMountToolsScope").value =
+      preset.autoMountToolsScope;
+  }
+  if (typeof preset.autoMountPrefillManual === "boolean") {
+    document.getElementById("autoMountPrefillManual").checked =
+      preset.autoMountPrefillManual;
+  }
 
   currentRules = cloneObj(preset.branchRules || GENERAL_BRANCH_RULES);
   renderRulesEditor();
@@ -393,6 +430,16 @@ function loadForm() {
     document.getElementById("autoApproveBlacklist").value =
       cfg.autoApproveBlacklist ?? DEFAULT_APPROVAL_BLACKLIST_GENERAL;
 
+    document.getElementById("autoMountToolsEnabled").checked = Boolean(
+      cfg.autoMountToolsEnabled
+    );
+    document.getElementById("autoMountToolsList").value =
+      cfg.autoMountToolsList || "";
+    document.getElementById("autoMountToolsScope").value =
+      cfg.autoMountToolsScope || "every_turn";
+    document.getElementById("autoMountPrefillManual").checked =
+      cfg.autoMountPrefillManual !== false;
+
     document.getElementById("mode").value = cfg.mode || "loop";
     document.getElementById("loopPrompt").value = cfg.loopPrompt || "";
     document.getElementById("queueText").value = cfg.queueText || "";
@@ -401,6 +448,12 @@ function loadForm() {
     );
     document.getElementById("branchingEnabled").checked =
       cfg.branchingEnabled !== false;
+    document.getElementById("pauseOnUserVerification").checked =
+      cfg.pauseOnUserVerification !== false;
+    document.getElementById("reviewModalPopupEnabled").checked =
+      cfg.reviewModalPopupEnabled !== false;
+    document.getElementById("userVerificationKeywords").value =
+      cfg.userVerificationKeywords ?? DEFAULT_USER_VERIFICATION_KEYWORDS;
     document.getElementById("pauseOnImageArtifact").checked = Boolean(
       cfg.pauseOnImageArtifact
     );
@@ -461,6 +514,14 @@ function buildFormPatch() {
     autoApproveBlacklist: document
       .getElementById("autoApproveBlacklist")
       .value.trim(),
+    autoMountToolsEnabled: document.getElementById("autoMountToolsEnabled")
+      .checked,
+    autoMountToolsList: document
+      .getElementById("autoMountToolsList")
+      .value.trim(),
+    autoMountToolsScope: document.getElementById("autoMountToolsScope").value,
+    autoMountPrefillManual: document.getElementById("autoMountPrefillManual")
+      .checked,
     activePresetId: document.getElementById("presetSelect").value,
     mode: document.getElementById("mode").value,
     loopPrompt:
@@ -468,6 +529,13 @@ function buildFormPatch() {
       DEFAULT_CONFIG.loopPrompt,
     queueText: document.getElementById("queueText").value,
     branchingEnabled: document.getElementById("branchingEnabled").checked,
+    pauseOnUserVerification: document.getElementById("pauseOnUserVerification")
+      .checked,
+    reviewModalPopupEnabled: document.getElementById("reviewModalPopupEnabled")
+      .checked,
+    userVerificationKeywords: document
+      .getElementById("userVerificationKeywords")
+      .value.trim(),
     pauseOnImageArtifact: document.getElementById("pauseOnImageArtifact")
       .checked,
     maxConsecutiveBranchHits: Math.max(
@@ -622,11 +690,18 @@ async function pollTelemetry() {
     }
 
     const revBox = document.getElementById("remoteReviewBox");
+    const revExcerptEl = document.getElementById("remoteReviewExcerpt");
     if (t.phase === "WAIT_REVIEW") {
       revBox.style.display = "flex";
       document.getElementById("remoteReviewTitle").textContent = `🔍 ${
         t.reviewReason || "待人工核验截图或里程碑"
       }`;
+      if (t.reviewExcerpt) {
+        revExcerptEl.style.display = "block";
+        revExcerptEl.textContent = t.reviewExcerpt;
+      } else {
+        revExcerptEl.style.display = "none";
+      }
     } else {
       revBox.style.display = "none";
     }
@@ -651,6 +726,27 @@ document.addEventListener("DOMContentLoaded", () => {
       syncSectionVisibility();
       saveForm();
     });
+  document
+    .getElementById("pauseOnUserVerification")
+    .addEventListener("change", () => {
+      syncSectionVisibility();
+      saveForm();
+    });
+  document
+    .getElementById("reviewModalPopupEnabled")
+    .addEventListener("change", saveForm);
+  document
+    .getElementById("autoMountToolsEnabled")
+    .addEventListener("change", () => {
+      syncSectionVisibility();
+      saveForm();
+    });
+  document
+    .getElementById("autoMountToolsScope")
+    .addEventListener("change", saveForm);
+  document
+    .getElementById("autoMountPrefillManual")
+    .addEventListener("change", saveForm);
 
   document.getElementById("enabled").addEventListener("change", saveForm);
   document.getElementById("lockToSession").addEventListener("change", saveForm);
@@ -776,12 +872,23 @@ document.addEventListener("DOMContentLoaded", () => {
   document
     .getElementById("remoteApproveBtn")
     .addEventListener("click", async () => {
+      const note = document.getElementById("remoteReviewNote").value;
       await chrome.runtime.sendMessage({
         type: "DISPATCH_TO_GEMINI_TAB",
-        payload: { action: "REVIEW_APPROVE" }
+        payload: { action: "REVIEW_APPROVE", note }
       });
       document.getElementById("remoteReviewNote").value = "";
-      showToast("已放行核验检查点，继续推进下一步");
+      showToast("已确认核验通过，继续推进下一步");
+    });
+
+  document
+    .getElementById("remoteOpenModalBtn")
+    .addEventListener("click", async () => {
+      await chrome.runtime.sendMessage({
+        type: "DISPATCH_TO_GEMINI_TAB",
+        payload: { action: "OPEN_REVIEW_MODAL" }
+      });
+      showToast("已在页面重新弹出核验提示框", "#fcd34d");
     });
 
   document
