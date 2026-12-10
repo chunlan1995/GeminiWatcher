@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "GeminiWatcher - Anti-Sleep & Autonomous Session Driver",
-  "version": "2.0.0",
-  "description": "Gemini 长程会话推进、多标签持续监控、工具自动审批与黑名单拦截、防抢输入保护、无缝续接以及 GitHub 一键自更新插件。",
+  "name": "GeminiWatcher - Smart @Mount, Option Picker & Auto-Continue",
+  "version": "2.1.0",
+  "description": "Gemini 网页版增强：输入框上方悬浮 @工具开关并在发送时自动前置挂载、独立后台会话分析回复选项并弹窗选答、识别要求继续时自动发送继续、工具弹窗自动审批与 GitHub 一键自更新。",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
@@ -26,7 +26,7 @@
   },
   "action": {
     "default_popup": "src/popup.html",
-    "default_title": "GeminiWatcher v2.0.0 控制台",
+    "default_title": "GeminiWatcher v2.1.0 控制台",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",
@@ -45,13 +45,13 @@
       "suggested_key": {
         "default": "Alt+Shift+G"
       },
-      "description": "一键启动 / 暂停当前 Gemini 会话自动推进"
+      "description": "一键开关自动继续推进"
     },
     "toggle-hud": {
       "suggested_key": {
         "default": "Alt+Shift+H"
       },
-      "description": "展开 / 折叠 Gemini 页面悬浮 HUD"
+      "description": "展开 / 折叠 Gemini 页面状态胶囊"
     }
   },
   "content_scripts": [

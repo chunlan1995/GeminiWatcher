@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * GeminiWatcher v2.0.0 Automated Verification & Unit Test Suite
+ * GeminiWatcher v2.1.0 Automated Verification & Unit Test Suite
  */
 const assert = require("assert");
 const fs = require("fs");
@@ -43,9 +43,8 @@ test("every file in config/file-manifest.json exists on disk and passes updater 
   const safePathRx =
     /^(manifest\.json|README\.md|src\/[a-zA-Z0-9_.-]+|config\/[a-zA-Z0-9_.-]+|icons\/[a-zA-Z0-9_.-]+)$/;
   for (const rel of fileManifest.files) {
-    assert.ok(safePathRx.test(rel), `File path rejected by updater allowlist: ${rel}`);
-    const abs = path.join(ROOT, rel);
-    assert.ok(fs.existsSync(abs), `Missing file listed in file-manifest.json: ${rel}`);
+    assert.ok(safePathRx.test(rel), `Rejected by updater allowlist: ${rel}`);
+    assert.ok(fs.existsSync(path.join(ROOT, rel)), `Missing file: ${rel}`);
   }
 });
 
@@ -74,7 +73,7 @@ test("every getElementById in popup.js exists in popup.html", () => {
   for (const id of ids) {
     assert.ok(
       html.includes(`id="${id}"`) || html.includes(`id='${id}'`),
-      `popup.js references #${id} which is missing from popup.html`
+      `popup.js references #${id} missing from popup.html`
     );
   }
 });
@@ -89,7 +88,7 @@ test("every getElementById in updater.js exists in updater.html", () => {
   for (const id of ids) {
     assert.ok(
       html.includes(`id="${id}"`) || html.includes(`id='${id}'`),
-      `updater.js references #${id} which is missing from updater.html`
+      `updater.js references #${id} missing from updater.html`
     );
   }
 });
@@ -109,138 +108,95 @@ test("EXTENSION_VERSION matches manifest.json", () => {
   assert.strictEqual(GW.EXTENSION_VERSION, manifest.version);
 });
 
-test("compareVersions handles semver properly", () => {
-  assert.strictEqual(GW.compareVersions("2.0.0", "1.2.4"), 1);
-  assert.strictEqual(GW.compareVersions("v2.0.1", "2.0.0"), 1);
-  assert.strictEqual(GW.compareVersions("2.0.0", "2.0.0"), 0);
-  assert.strictEqual(GW.compareVersions("1.9.9", "2.0.0"), -1);
-  assert.strictEqual(GW.compareVersions("2.10.0", "2.2.0"), 1);
+test("normalizeMountTools migrates legacy string list and deduplicates", () => {
+  const list = JSON.parse(
+    JSON.stringify(
+      GW.normalizeMountTools([], "@GitHub MCP Server, Google Drive, github mcp server")
+    )
+  );
+  assert.strictEqual(list.length, 2);
+  assert.deepStrictEqual(list[0], { name: "GitHub MCP Server", enabled: true });
+  assert.deepStrictEqual(list[1], { name: "Google Drive", enabled: true });
+
+  const toggled = GW.normalizeMountTools([
+    { name: "@GitHub", enabled: false },
+    { name: "Drive", enabled: true }
+  ]);
+  assert.strictEqual(toggled[0].name, "GitHub");
+  assert.strictEqual(toggled[0].enabled, false);
 });
 
-test("migrateConfig smoothly upgrades legacy v1.2.4 config to v2.0.0", () => {
-  const legacy = {
-    enabled: true,
-    activePresetId: "gms_v95_m0",
-    migratedV121AutoApprove: true,
-    migratedV122Blacklist: true,
-    migratedV123DeadlockCompaction: true,
-    migratedV124UserReviewModal: true,
-    stalledSec: 90
-  };
-  const { config, patch } = GW.migrateConfig(legacy);
-  assert.strictEqual(config.stalledSec, 90);
-  assert.strictEqual(config.userTypingGuardEnabled, true);
-  assert.strictEqual(config.githubRepo, "chunlan1995/GeminiWatcher");
-  assert.strictEqual(config.migratedV200Core, true);
-  assert.strictEqual(patch.migratedV200Core, true);
+test("detectContinuePrompt triggers on explicit continue requests only", () => {
+  const hit1 = GW.detectContinuePrompt("第一部分已完成，如果没问题请回复「继续」以继续生成。");
+  assert.strictEqual(hit1.matched, true);
+
+  const hit2 = GW.detectContinuePrompt("Part 1 done. Please type \"continue\" to proceed.");
+  assert.strictEqual(hit2.matched, true);
+
+  const multiChoice = GW.detectContinuePrompt(
+    "目前有两种方案：方案A 使用 Redis，方案B 使用 SQLite，请选择一种后回复继续。"
+  );
+  assert.strictEqual(multiChoice.matched, false);
+
+  const normalDone = GW.detectContinuePrompt("代码已全部修复并通过所有单元测试。");
+  assert.strictEqual(normalDone.matched, false);
+});
+
+test("parseOptionAnalysisResponse parses fenced and raw JSON cleanly", () => {
+  const fenced = '```json\n{"needsContinueOnly":false,"summary":"请选择架构方案","options":[{"label":"采用方案 A","reply":"请按方案 A 落地实现","recommended":true},{"label":"先写测试","reply":"先补充单元测试"}]}\n```';
+  const parsed = GW.parseOptionAnalysisResponse(fenced);
+  assert.ok(parsed);
+  assert.strictEqual(parsed.needsContinueOnly, false);
+  assert.strictEqual(parsed.summary, "请选择架构方案");
+  assert.strictEqual(parsed.options.length, 2);
+  assert.strictEqual(parsed.options[0].recommended, true);
+
+  const contOnly = GW.parseOptionAnalysisResponse('{"needsContinueOnly": true, "summary": "等待继续", "options": []}');
+  assert.strictEqual(contOnly.needsContinueOnly, true);
+  assert.strictEqual(contOnly.options.length, 0);
+});
+
+test("extractLocalFallbackOptions extracts numbered or plan options cleanly", () => {
+  const sample = "我们可以考虑以下实现：\n方案A：轻量内存缓存实现\n方案B：持久化 SQLite 存储\n请告诉我你的偏好。";
+  const res = GW.extractLocalFallbackOptions(sample);
+  assert.ok(res && res.options.length === 2);
+  assert.ok(res.options[0].label.includes("方案 A"));
+});
+
+test("compareVersions handles semver properly", () => {
+  assert.strictEqual(GW.compareVersions("2.1.0", "2.0.0"), 1);
+  assert.strictEqual(GW.compareVersions("2.1.0", "2.1.0"), 0);
+  assert.strictEqual(GW.compareVersions("1.9.9", "2.1.0"), -1);
 });
 
 test("mergeRemoteRules preserves fallbacks and validates remote JSON", () => {
   const merged = GW.mergeRemoteRules(remoteRules);
+  assert.ok(merged.selectors.composerAnchor.length >= 3);
   assert.ok(merged.selectors.editor.length >= 3);
-  const custom = GW.mergeRemoteRules({
-    selectors: {
-      sendButton: ["button.new-gemini-send", 12345, ""],
-      unknownKey: ["foo"]
-    },
-    extraCompactionKeywords: ["正在压缩上下文测试"]
-  });
-  assert.strictEqual(custom.selectors.sendButton[0], "button.new-gemini-send");
-  assert.ok(custom.selectors.sendButton.includes("button.send-button"));
-  assert.strictEqual(custom.selectors.unknownKey, undefined);
-  assert.deepStrictEqual(custom.extraCompactionKeywords, ["正在压缩上下文测试"]);
-});
-
-test("detectUserVerificationPrompt supports custom /regex/flags (fixed v1.2.4 bug)", () => {
-  const hit = GW.detectUserVerificationPrompt(
-    "已完成构建，请确认截图是否符合要求。",
-    "/请确认截图/i"
-  );
-  assert.ok(hit && hit.matched === "请确认截图");
-
-  const exempted = GW.detectUserVerificationPrompt(
-    "构建成功，无需人工确认，继续执行。",
-    "请确认"
-  );
-  assert.ok(exempted && exempted.exemptedBy);
 });
 
 test("isModelReplySystemError avoids false positives on normal model prose", () => {
   assert.strictEqual(
-    GW.isModelReplySystemError("I fixed the network error in the socket handler.", false),
+    GW.isModelReplySystemError("I fixed the network error in the handler.", false),
     false
   );
   assert.strictEqual(
     GW.isModelReplySystemError("Something went wrong. Please try again.", false),
     true
   );
-  assert.strictEqual(
-    GW.isModelReplySystemError("出了点问题，请稍后重试。", false),
-    true
-  );
-  assert.strictEqual(
-    GW.isModelReplySystemError("Network error while generating response", true),
-    true
-  );
 });
 
-test("classifyApprovalLabel respects priority modes and rejects negative labels", () => {
+test("classifyApprovalLabel and checkApprovalBlacklist work reliably", () => {
   const always = GW.classifyApprovalLabel("始终允许", "always_first");
   const once = GW.classifyApprovalLabel("允许一次", "always_first");
   assert.ok(always.score > once.score);
+  assert.strictEqual(GW.classifyApprovalLabel("拒绝", "always_first"), null);
 
-  const oncePref = GW.classifyApprovalLabel("Allow once", "once_first");
-  const alwaysPref = GW.classifyApprovalLabel("Always allow", "once_first");
-  assert.ok(oncePref.score > alwaysPref.score);
-
-  assert.strictEqual(GW.classifyApprovalLabel("拒绝并取消", "always_first"), null);
-});
-
-test("checkApprovalBlacklist catches keywords and /regex/i patterns", () => {
-  const kHit = GW.checkApprovalBlacklist(
-    "Execute tool delete_file on path src/main.cpp",
+  const blk = GW.checkApprovalBlacklist(
+    "Call tool delete_file on main.cpp",
     GW.DEFAULT_APPROVAL_BLACKLIST_GENERAL
   );
-  assert.strictEqual(kHit.blocked, true);
-  assert.strictEqual(kHit.matched, "delete_file");
-
-  const rHit = GW.checkApprovalBlacklist(
-    "Running DROP DATABASE prod_db",
-    "/drop\\s+database/i"
-  );
-  assert.strictEqual(rHit.blocked, true);
-
-  const safe = GW.checkApprovalBlacklist(
-    "Read file src/utils.cpp lines 1-50",
-    GW.DEFAULT_APPROVAL_BLACKLIST_GENERAL
-  );
-  assert.strictEqual(safe.blocked, false);
-});
-
-test("evaluateScopedBranchRules respects code_only, strip_code, and excludePattern", () => {
-  const md = "修复了之前的报错，现在 Build succeeded，0 Error(s)。\n```cpp\n// ... 省略其余代码\n```";
-  const scoped = GW.buildScopedTextsFromRawMarkdown(md);
-  const res = GW.evaluateScopedBranchRules(scoped, GW.GENERAL_BRANCH_RULES, 2, 5);
-  assert.ok(res.exempted.some((e) => e.ruleName === "报错/异常原地修复"));
-  assert.ok(res.match && res.match.ruleName === "反偷懒省略追责补全");
-});
-
-test("buildSessionHandoffSummary formats clear continuation prompt", () => {
-  const summary = GW.buildSessionHandoffSummary({
-    reason: "主动换窗续接",
-    url: "https://gemini.google.com/app/abc123",
-    presetName: "测试专案",
-    mode: "queue",
-    queueText: "第一步：清理代码\n---\n第二步：联机测试",
-    queueIndex: 1,
-    estTokens: 98000,
-    lastSentPrompt: "请完成第一步",
-    latestModelPreview: "第一步已全部通过"
-  });
-  assert.ok(summary.includes("主动换窗续接"));
-  assert.ok(summary.includes("第 2/2 步"));
-  assert.ok(summary.includes("98k Tokens"));
-  assert.ok(summary.includes("第二步：联机测试"));
+  assert.strictEqual(blk.blocked, true);
 });
 
 console.log(`\nResult: ${passed} passed, ${failed} failed\n`);

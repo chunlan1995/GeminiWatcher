@@ -1,14 +1,21 @@
 {
   "schemaVersion": 1,
-  "minExtensionVersion": "2.0.0",
-  "updatedAt": "2026-12-10T00:00:00Z",
-  "notes": "GeminiWatcher 云端热更新规则与 DOM 选择器基线（纯数据配置，遵循 Chrome MV3 规范，无需重新加载扩展即可生效）",
+  "minExtensionVersion": "2.1.0",
+  "updatedAt": "2026-12-10T01:25:00Z",
+  "notes": "GeminiWatcher 云端热更新选择器与关键字基线（纯 JSON 配置，免重载生效）",
   "selectors": {
     "editor": [
       "rich-textarea div.ql-editor[contenteditable=\"true\"]",
       "rich-textarea div[contenteditable=\"true\"]",
       "div[role=\"textbox\"][contenteditable=\"true\"]",
       "div.ql-editor[contenteditable=\"true\"]"
+    ],
+    "composerAnchor": [
+      ".input-area-container",
+      "input-container",
+      ".input-area",
+      ".text-input-field",
+      "rich-textarea"
     ],
     "sendButton": [
       "button.send-button",
@@ -79,6 +86,5 @@
   },
   "extraCompactionKeywords": [],
   "extraErrorBannerKeywords": [],
-  "extraVerificationKeywords": [],
-  "extraVerificationExclude": []
+  "extraContinueKeywords": []
 }
