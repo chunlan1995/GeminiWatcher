@@ -1,10 +1,10 @@
 /**
- * GeminiWatcher v1.2.2 Background Service Worker
+ * GeminiWatcher v1.2.3 Background Service Worker
  * 职责：
  * 1. 防丢弃保护：锁定所有 gemini.google.com 标签页 autoDiscardable = false
  * 2. 单会话锁定路由：识别被绑定的主推进标签页 (boundTabId + boundConvId)，杜绝多开窗口串台误刷新
  * 3. 连通性探测：在执行自动刷新前先做真实网络探测，防止断网刷新坠入恐龙错误页
- * 4. 分级硬假死看门狗：保护人工核验检查点与高危黑名单拦截挂起态，仅对真实假死会话做安全刷新
+ * 4. 分级硬假死看门狗：保护人工核验检查点、上下文压缩与高危黑名单拦截挂起态，仅对真实假死会话做安全刷新
  */
 
 importScripts("/src/presets.js");
@@ -22,6 +22,7 @@ const NOTIFICATION_ICON =
 // tabId -> session telemetry
 const tabSessions = new Map();
 const pendingReloadWaiters = new Set();
+const lastReloadAtByTab = new Map();
 
 function isGeminiUrl(url) {
   return typeof url === "string" && url.startsWith("https://gemini.google.com/");
@@ -119,7 +120,7 @@ async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
   if (pendingReloadWaiters.has(tabId)) return { queued: true };
 
   const cfg = await getConfig();
-  if (!cfg.autoReloadOnStall) {
+  if (!cfg.autoReloadOnStall && !(snapshotPayload && snapshotPayload.manualForce)) {
     return { ok: false, skipped: "autoReloadOnStall disabled" };
   }
 
@@ -135,23 +136,46 @@ async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
     return { ok: false, skipped: "not gemini url" };
   }
 
-  if (cfg.lockToSession && cfg.boundTabId && tabId !== cfg.boundTabId) {
+  if (cfg.lockToSession && cfg.boundTabId && tabId !== cfg.boundTabId && !(snapshotPayload && snapshotPayload.manualForce)) {
     return { ok: false, skipped: "not bound target tab" };
   }
 
   const session = tabSessions.get(tabId) || {};
-  if (
-    session.phase === "WAIT_REVIEW" ||
-    session.phase === "WAIT_APPROVAL" ||
-    session.execSubstate === "APPROVAL_BLOCKED"
-  ) {
-    return { ok: false, skipped: `protected phase ${session.phase}` };
+  const manualForce = Boolean(snapshotPayload && snapshotPayload.manualForce);
+  const compactionTimedOut = Boolean(
+    snapshotPayload && snapshotPayload.compactionTimedOut
+  );
+  if (!manualForce) {
+    if (
+      session.phase === "WAIT_REVIEW" ||
+      session.phase === "WAIT_APPROVAL" ||
+      session.phase === "DEADLOCKED" ||
+      session.execSubstate === "APPROVAL_BLOCKED"
+    ) {
+      return { ok: false, skipped: `protected phase ${session.phase}` };
+    }
+    if (
+      !compactionTimedOut &&
+      (session.phase === "COMPACTING" || session.execSubstate === "COMPACTING")
+    ) {
+      return { ok: false, skipped: "protected phase COMPACTING" };
+    }
+    const cooldownMs = Math.max(10, Number(cfg.reloadCooldownSec) || 25) * 1000;
+    const lastReloadAt = lastReloadAtByTab.get(tabId) || 0;
+    if (lastReloadAt && Date.now() - lastReloadAt < cooldownMs) {
+      return {
+        ok: false,
+        skipped: `reload cooldown (${Math.ceil(
+          (cooldownMs - (Date.now() - lastReloadAt)) / 1000
+        )}s remaining)`
+      };
+    }
   }
 
   const nextReloadCount =
     (Number(snapshotPayload.reloadCount ?? session.reloadCount) || 0) + 1;
 
-  if (nextReloadCount > Number(cfg.maxReloads || 5)) {
+  if (!manualForce && nextReloadCount > Number(cfg.maxReloads || 5)) {
     await chrome.storage.local.set({ enabled: false });
     await pushNotification(
       "达到最大自愈刷新上限",
@@ -184,7 +208,11 @@ async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
     ),
     lastSentPrompt: snapshotPayload.lastSentPrompt ?? session.lastSentPrompt ?? "",
     preReloadUserCount: snapshotPayload.userCount ?? session.userCount ?? 0,
-    preReloadModelCount: snapshotPayload.modelCount ?? session.modelCount ?? 0
+    preReloadModelCount: snapshotPayload.modelCount ?? session.modelCount ?? 0,
+    deadlockStrikes:
+      snapshotPayload.deadlockStrikes ?? session.deadlockStrikes ?? 0,
+    preReloadProgressFp:
+      snapshotPayload.progressFp ?? session.progressFp ?? ""
   };
 
   const storagePatch = {
@@ -212,6 +240,7 @@ async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
         const retryProbe = await probeGeminiConnectivity();
         if (retryProbe.online) {
           pendingReloadWaiters.delete(tabId);
+          lastReloadAtByTab.set(tabId, Date.now());
           await chrome.tabs.reload(tabId, { bypassCache: false });
           await lockTabAntiDiscard(tabId);
           await pushNotification(
@@ -227,6 +256,7 @@ async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
     return { ok: true, deferredForNetwork: true };
   }
 
+  lastReloadAtByTab.set(tabId, Date.now());
   await chrome.tabs.reload(tabId, { bypassCache: false });
   await lockTabAntiDiscard(tabId);
   await pushNotification(
@@ -248,13 +278,18 @@ async function inspectFrozenTabs() {
     if (
       session.phase === "WAIT_REVIEW" ||
       session.phase === "WAIT_APPROVAL" ||
+      session.phase === "DEADLOCKED" ||
       session.execSubstate === "APPROVAL_BLOCKED"
     ) {
       continue;
     }
 
+    const compactingLimitMs =
+      Math.max(90, Number(cfg.compactingStalledSec) || 240) * 1000;
     const effectiveLimitMs =
-      session.execSubstate === "TOOL_OR_THINKING"
+      session.phase === "COMPACTING" || session.execSubstate === "COMPACTING"
+        ? Math.max(baseFreezeMs, compactingLimitMs)
+        : session.execSubstate === "TOOL_OR_THINKING"
         ? Math.max(baseFreezeMs, 120 * 1000)
         : baseFreezeMs;
 
@@ -420,6 +455,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         break;
       }
 
+      case "OPEN_NEW_GEMINI_SESSION": {
+        try {
+          const created = await chrome.tabs.create({
+            url: "https://gemini.google.com/app",
+            active: true
+          });
+          sendResponse({ ok: true, tabId: created && created.id });
+        } catch (err) {
+          sendResponse({ ok: false, error: String(err) });
+        }
+        break;
+      }
+
       case "OPEN_SIDEPANEL": {
         try {
           const winId =
@@ -493,6 +541,7 @@ chrome.tabs.onUpdated.addListener((tabId, _changeInfo, tab) => {
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   tabSessions.delete(tabId);
   pendingReloadWaiters.delete(tabId);
+  lastReloadAtByTab.delete(tabId);
   chrome.storage.local.remove(`gw_recovery_tab_${tabId}`);
 
   const cfg = await getConfig();
@@ -526,6 +575,12 @@ chrome.runtime.onInstalled.addListener(() => {
             : DEFAULT_APPROVAL_BLACKLIST_GENERAL;
       }
       merged.migratedV122Blacklist = true;
+    }
+    if (!existing || !existing.migratedV123DeadlockCompaction) {
+      if (!merged.compactingStalledSec) merged.compactingStalledSec = 240;
+      if (!merged.maxDeadlockStrikes) merged.maxDeadlockStrikes = 2;
+      if (!merged.reloadCooldownSec) merged.reloadCooldownSec = 25;
+      merged.migratedV123DeadlockCompaction = true;
     }
     chrome.storage.local.set(merged);
   });

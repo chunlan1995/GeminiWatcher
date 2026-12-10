@@ -116,6 +116,8 @@
         emit("UPSTREAM_ERROR", {
           reqId,
           status: this.status || 0,
+          durationMs: Date.now() - startTs,
+          totalBytes: lastLoaded,
           reason: "XHR Network Error",
           isChatStream
         });
@@ -174,6 +176,9 @@
             emit("UPSTREAM_ERROR", {
               reqId,
               status: response.status,
+              durationMs: Date.now() - startTs,
+              totalBytes: 0,
+              isChatStream: true,
               reason: `HTTP ${response.status}`
             });
             return response;
