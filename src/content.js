@@ -1,5 +1,5 @@
 /**
- * GeminiWatcher v1.2.3 Content Engine & Shadow-DOM Telemetry HUD
+ * GeminiWatcher v1.2.4 Content Engine & Shadow-DOM Telemetry HUD
  *
  * 核心能力：
  * 1. 工具调用弹窗优先级自动审批 + 高危操作黑名单熔断拦截 (High-Risk Blacklist Guard)：
@@ -8,7 +8,7 @@
  *      立即中止自动点击、切换为高危拦截挂起态、冻结超时刷新看门狗并推送最高优先级桌面告警！
  * 2. 单会话锁定隔离 (Per-Tab / convId Binding) + 四重防休眠 (Anti-Sleep)
  * 3. 上下文压缩防误刷新保护 (COMPACTING) + 无限等待/会话死锁熔断 (DEADLOCKED) 与一键续接单
- * 4. 工具/思考态长超时保护 (THINKING) + 分作用域/豁免词分支路由 + 截图人工核验检查点 (WAIT_REVIEW) + M0 铁律周期锚点与高水位归档
+ * 4. 上下文用户核验自动暂停与居中提示框 (WAIT_REVIEW Modal) + 工具/思考态长超时保护 (THINKING) + 分作用域/豁免词分支路由 + M0 铁律周期锚点与高水位归档
  */
 (() => {
   if (window.__GEMINI_WATCHER_CONTENT_ACTIVE__) return;
@@ -19,13 +19,16 @@
     GENERAL_BRANCH_RULES,
     DEFAULT_APPROVAL_BLACKLIST_GENERAL,
     DEFAULT_APPROVAL_BLACKLIST_M0,
+    DEFAULT_USER_VERIFICATION_KEYWORDS,
     classifyApprovalLabel,
     checkApprovalBlacklist,
     parseCommaTerms,
     renderTemplateVars,
     evaluateScopedBranchRules,
     detectCompactionText,
-    isErrorBannerText
+    isErrorBannerText,
+    detectUserVerificationPrompt,
+    parseAutoMountTools
   } = globalThis.GW_SHARED;
 
   let config = { ...DEFAULT_CONFIG };
@@ -66,7 +69,9 @@
 
     // 人工核验检查点状态
     reviewReason: "",
+    reviewExcerpt: "",
     reviewPendingSig: "",
+    reviewModalDismissed: false,
     lastReviewedSignature: "",
 
     lastActivityAt: Date.now(),
@@ -77,6 +82,8 @@
     lastSentPrompt: "",
     awaitingReplyForTurn: false,
     isSendingLock: false,
+    isMountingToolsLock: false,
+    lastPrefilledToolTurnKey: "",
 
     // 连接与保活遥测
     browserOnline: navigator.onLine,
@@ -1072,6 +1079,7 @@
       autoApproveTools: Boolean(config.autoApproveTools),
       autoApprovePriority: config.autoApprovePriority || "always_first",
       reviewReason: runtime.reviewReason,
+      reviewExcerpt: runtime.reviewExcerpt,
       convId: runtime.convId,
       replyCount: runtime.replyCount,
       mainStepSentCount: runtime.mainStepSentCount,
@@ -1131,6 +1139,186 @@
     return null;
   }
 
+  function getToolsToMountNow(forceManual = false) {
+    if (!forceManual && !config.autoMountToolsEnabled) return [];
+    const tools = parseAutoMountTools(config.autoMountToolsList);
+    if (!tools.length) return [];
+    if (!forceManual && config.autoMountToolsScope === "first_turn_only") {
+      if (runtime.userTurns > 0) return [];
+    }
+    return tools;
+  }
+
+  function findMentionMenuOption(toolName) {
+    const targetLower = String(toolName || "").trim().toLowerCase();
+    if (!targetLower) return null;
+
+    const selectors = [
+      ".cdk-overlay-pane [role='option']",
+      ".cdk-overlay-pane mat-option",
+      ".cdk-overlay-pane [role='menuitem']",
+      "[role='listbox'] [role='option']",
+      "mat-autocomplete [role='option']",
+      ".cdk-overlay-pane button",
+      ".cdk-overlay-pane li"
+    ];
+
+    let exactMatch = null;
+    let partialMatch = null;
+
+    for (const sel of selectors) {
+      const nodes = document.querySelectorAll(sel);
+      for (const el of nodes) {
+        if (!el || el.closest("#gemini-watcher-hud-host") || el.closest("#gemini-watcher-review-modal-host")) {
+          continue;
+        }
+        if (!isButtonActuallyVisible(el)) continue;
+        const txt = (el.innerText || el.textContent || "")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (!txt || txt.length > 140) continue;
+        const txtLower = txt.toLowerCase();
+        const firstLineLower = (el.innerText || "")
+          .split("\n")[0]
+          .replace(/^[@＠]+/, "")
+          .trim()
+          .toLowerCase();
+        if (firstLineLower === targetLower || txtLower === targetLower || txtLower === `@${targetLower}`) {
+          exactMatch = el;
+          break;
+        }
+        if (!partialMatch && (txtLower.includes(targetLower) || targetLower.includes(firstLineLower))) {
+          if (firstLineLower.length >= 2) {
+            partialMatch = el;
+          }
+        }
+      }
+      if (exactMatch) break;
+    }
+
+    return exactMatch || partialMatch;
+  }
+
+  function moveCaretToEnd(editor) {
+    try {
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(editor);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } catch (_) {}
+  }
+
+  function execInsertTextSafe(editor, text) {
+    let inserted = false;
+    try {
+      inserted = document.execCommand("insertText", false, text);
+    } catch (_) {
+      inserted = false;
+    }
+    if (!inserted) {
+      const node = document.createTextNode(text);
+      editor.appendChild(node);
+      moveCaretToEnd(editor);
+      editor.dispatchEvent(
+        new InputEvent("input", {
+          bubbles: true,
+          cancelable: true,
+          inputType: "insertText",
+          data: text
+        })
+      );
+    }
+  }
+
+  async function mountToolsIntoEditor(editor, tools, clearFirst = false) {
+    if (!editor || !Array.isArray(tools) || !tools.length) return [];
+    const mounted = [];
+    editor.focus();
+
+    if (clearFirst) {
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(editor);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      try {
+        document.execCommand("delete", false, null);
+      } catch (_) {
+        while (editor.firstChild) editor.removeChild(editor.firstChild);
+      }
+    } else {
+      moveCaretToEnd(editor);
+    }
+
+    for (const toolName of tools) {
+      const curTextLower = (editor.innerText || "").toLowerCase();
+      if (curTextLower.includes(`@${toolName.toLowerCase()}`)) {
+        mounted.push(toolName);
+        continue;
+      }
+
+      moveCaretToEnd(editor);
+      execInsertTextSafe(editor, `@${toolName}`);
+
+      // 等待 Gemini 原生 @提及菜单弹出并点选对应工具芯片
+      let clickedChip = false;
+      const deadline = Date.now() + 420;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 70));
+        const opt = findMentionMenuOption(toolName);
+        if (opt) {
+          triggerRobustButtonClick(opt);
+          clickedChip = true;
+          await new Promise((r) => setTimeout(r, 150));
+          break;
+        }
+      }
+
+      moveCaretToEnd(editor);
+      const afterText = editor.innerText || "";
+      if (!clickedChip || !afterText.endsWith(" ")) {
+        execInsertTextSafe(editor, " ");
+      }
+      mounted.push(toolName);
+    }
+
+    return mounted;
+  }
+
+  async function tryPrefillToolsForManualTurn() {
+    if (
+      !config.autoMountToolsEnabled ||
+      config.autoMountPrefillManual === false ||
+      runtime.isSendingLock ||
+      runtime.isMountingToolsLock ||
+      isStopButtonVisible()
+    ) {
+      return;
+    }
+    const tools = getToolsToMountNow(false);
+    if (!tools.length) return;
+
+    const turnKey = `${runtime.convId || "new"}:${runtime.userTurns}:${tools.join(",")}`;
+    if (runtime.lastPrefilledToolTurnKey === turnKey) return;
+
+    const editor = findEditor();
+    if (!editor) return;
+    if ((editor.innerText || "").trim().length > 0) return;
+
+    runtime.isMountingToolsLock = true;
+    runtime.lastPrefilledToolTurnKey = turnKey;
+    try {
+      const mounted = await mountToolsIntoEditor(editor, tools, false);
+      if (mounted.length) {
+        addLog("info", `已为当前轮次自动预填挂载工具: ${mounted.map((t) => "@" + t).join(" ")}`);
+      }
+    } finally {
+      runtime.isMountingToolsLock = false;
+    }
+  }
+
   async function injectAndSendPrompt(promptText, statusPrefix = "") {
     if (runtime.isSendingLock) return false;
     runtime.isSendingLock = true;
@@ -1160,7 +1348,24 @@
       range.selectNodeContents(editor);
       sel.removeAllRanges();
       sel.addRange(range);
+      try {
+        document.execCommand("delete", false, null);
+      } catch (_) {
+        while (editor.firstChild) editor.removeChild(editor.firstChild);
+      }
 
+      // 自动挂载配置的 @工具 / MCP 扩展（避免每轮手动 @）
+      const toolsToMount = getToolsToMountNow(false).filter(
+        (t) => !String(promptText || "").toLowerCase().includes(`@${t.toLowerCase()}`)
+      );
+      if (toolsToMount.length) {
+        const mounted = await mountToolsIntoEditor(editor, toolsToMount, false);
+        if (mounted.length) {
+          addLog("info", `本轮已自动挂载工具: ${mounted.map((t) => "@" + t).join(" ")}`);
+        }
+      }
+
+      moveCaretToEnd(editor);
       let inserted = false;
       try {
         inserted = document.execCommand("insertText", false, promptText);
@@ -1169,7 +1374,6 @@
       }
 
       if (!inserted || !(editor.innerText || "").trim()) {
-        while (editor.firstChild) editor.removeChild(editor.firstChild);
         const lines = String(promptText).split("\n");
         for (const line of lines) {
           const p = document.createElement("p");
@@ -1230,41 +1434,413 @@
     }
   }
 
-  // ==================== 5. 人工核验检查点 (WAIT_REVIEW) 审批闭环 ====================
-  function enterReviewCheckpoint(reason, sig) {
+  // ==================== 5. 人工核验检查点 (WAIT_REVIEW) 审批闭环 & 居中弹窗 ====================
+  let reviewModalRefs = null;
+
+  function playReviewAlertChime() {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const now = ctx.currentTime;
+      const freqs = [587.33, 880];
+      freqs.forEach((f, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(f, now + idx * 0.14);
+        gain.gain.setValueAtTime(0.0001, now + idx * 0.14);
+        gain.gain.exponentialRampToValueAtTime(0.06, now + idx * 0.14 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.14 + 0.22);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + idx * 0.14);
+        osc.stop(now + idx * 0.14 + 0.24);
+      });
+      setTimeout(() => {
+        ctx.close().catch(() => {});
+      }, 650);
+    } catch (_) {}
+  }
+
+  function ensureReviewModalMounted() {
+    if (reviewModalRefs) return reviewModalRefs;
+
+    const host = document.createElement("div");
+    host.id = "gemini-watcher-review-modal-host";
+    host.style.cssText =
+      "position:fixed;inset:0;z-index:2147483647;display:none;pointer-events:auto;";
+
+    const shadow = host.attachShadow({ mode: "open" });
+    const style = document.createElement("style");
+    style.textContent = `
+      :host { all: initial; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; }
+      .backdrop {
+        position: fixed;
+        inset: 0;
+        background: rgba(2, 6, 23, 0.72);
+        backdrop-filter: blur(4px);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+        box-sizing: border-box;
+      }
+      .modal {
+        width: min(560px, 94vw);
+        max-height: 86vh;
+        display: flex;
+        flex-direction: column;
+        background: #0f172a;
+        color: #f8fafc;
+        border: 1px solid rgba(245, 158, 11, 0.72);
+        border-radius: 14px;
+        box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(251, 191, 36, 0.16);
+        overflow: hidden;
+      }
+      .modal-hdr {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 13px 16px;
+        background: linear-gradient(90deg, rgba(120, 53, 15, 0.72), rgba(30, 41, 59, 0.92));
+        border-bottom: 1px solid rgba(245, 158, 11, 0.35);
+      }
+      .modal-title {
+        font-size: 14px;
+        font-weight: 800;
+        color: #fde68a;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .close-btn {
+        background: rgba(15, 23, 42, 0.7);
+        color: #cbd5e1;
+        border: 1px solid rgba(148, 163, 184, 0.32);
+        border-radius: 7px;
+        padding: 4px 10px;
+        font-size: 11.5px;
+        cursor: pointer;
+      }
+      .close-btn:hover { background: #1e293b; color: #fff; }
+      .modal-body {
+        padding: 14px 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        overflow-y: auto;
+      }
+      .reason-pill {
+        font-size: 12px;
+        font-weight: 700;
+        color: #fcd34d;
+        background: rgba(120, 53, 15, 0.35);
+        border: 1px solid rgba(245, 158, 11, 0.45);
+        border-radius: 8px;
+        padding: 7px 10px;
+        line-height: 1.45;
+      }
+      .excerpt-label {
+        font-size: 11px;
+        font-weight: 600;
+        color: #94a3b8;
+        margin-bottom: 4px;
+      }
+      .excerpt-box {
+        background: rgba(2, 6, 23, 0.78);
+        border: 1px solid rgba(148, 163, 184, 0.24);
+        border-radius: 8px;
+        padding: 10px 12px;
+        font-size: 12px;
+        color: #e2e8f0;
+        line-height: 1.55;
+        max-height: 200px;
+        overflow-y: auto;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .note-input {
+        width: 100%;
+        box-sizing: border-box;
+        min-height: 64px;
+        resize: vertical;
+        background: rgba(15, 23, 42, 0.92);
+        color: #f8fafc;
+        border: 1px solid rgba(245, 158, 11, 0.45);
+        border-radius: 8px;
+        padding: 8px 10px;
+        font-size: 12px;
+        font-family: inherit;
+        line-height: 1.45;
+      }
+      .note-input:focus {
+        outline: none;
+        border-color: #fbbf24;
+        box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.22);
+      }
+      .hint {
+        font-size: 11px;
+        color: #94a3b8;
+        line-height: 1.45;
+      }
+      .modal-ftr {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        padding: 12px 16px;
+        background: rgba(15, 23, 42, 0.96);
+        border-top: 1px solid rgba(148, 163, 184, 0.16);
+      }
+      .mbtn {
+        padding: 8px 12px;
+        border-radius: 8px;
+        font-size: 12px;
+        font-weight: 700;
+        cursor: pointer;
+        border: 1px solid rgba(148, 163, 184, 0.3);
+        background: #1e293b;
+        color: #e2e8f0;
+      }
+      .mbtn:hover { background: #334155; }
+      .mbtn.pass {
+        flex: 1.4;
+        background: #15803d;
+        border-color: #22c55e;
+        color: #fff;
+      }
+      .mbtn.pass:hover { background: #16a34a; }
+      .mbtn.reject {
+        flex: 1;
+        background: #b45309;
+        border-color: #f59e0b;
+        color: #fff;
+      }
+      .mbtn.reject:hover { background: #d97706; }
+      .mbtn.ghost {
+        background: transparent;
+        color: #94a3b8;
+      }
+      .mbtn.ghost:hover { background: rgba(148, 163, 184, 0.14); color: #f8fafc; }
+    `;
+
+    const reasonPill = h("div", { className: "reason-pill" }, "");
+    const excerptBox = h("div", { className: "excerpt-box" }, "");
+    const noteInput = h("textarea", {
+      className: "note-input",
+      placeholder:
+        "可选：输入你的核验结果或修改意见（留空点「确认已处理 · 继续推进」将直接按主线继续；填写后点「打回重修」则原地要求修正）"
+    });
+    ["keydown", "keyup", "keypress"].forEach((evt) => {
+      noteInput.addEventListener(evt, (e) => {
+        if (evt === "keydown" && e.key === "Escape") {
+          dismissReviewModalToHud();
+        }
+        e.stopPropagation();
+      });
+    });
+
+    const closeBtn = h(
+      "button",
+      {
+        className: "close-btn",
+        title: "暂时隐藏弹窗去查看页面内容（仍保持暂停，可在右下角 HUD 重新打开）",
+        onClick: () => dismissReviewModalToHud()
+      },
+      "👁 暂隐去查看页面 (Esc)"
+    );
+
+    const passBtn = h(
+      "button",
+      {
+        className: "mbtn pass",
+        onClick: () => {
+          const note = noteInput.value;
+          noteInput.value = "";
+          approveReviewAndContinue(note);
+        }
+      },
+      "✓ 确认已处理 · 继续推进"
+    );
+
+    const rejectBtn = h(
+      "button",
+      {
+        className: "mbtn reject",
+        onClick: () => {
+          const note = noteInput.value;
+          noteInput.value = "";
+          rejectReviewAndHold(note);
+        }
+      },
+      "✕ 打回重修 (不跳步)"
+    );
+
+    const pauseOnlyBtn = h(
+      "button",
+      {
+        className: "mbtn ghost",
+        title: "关闭弹窗并保持暂停，由你在页面手动输入回复",
+        onClick: () => {
+          noteInput.value = "";
+          pauseOnlyFromReview();
+        }
+      },
+      "⏸ 仅暂停 (手动回复)"
+    );
+
+    const modal = h(
+      "div",
+      { className: "modal" },
+      h(
+        "div",
+        { className: "modal-hdr" },
+        h("div", { className: "modal-title" }, "🔍 上下文提示需要用户核验 · 自动推进已暂停"),
+        closeBtn
+      ),
+      h(
+        "div",
+        { className: "modal-body" },
+        reasonPill,
+        h(
+          "div",
+          null,
+          h("div", { className: "excerpt-label" }, "最新回复核验提示上下文："),
+          excerptBox
+        ),
+        noteInput,
+        h(
+          "div",
+          { className: "hint" },
+          "自动推进与超时刷新看门狗均已冻结。你可以先点右上角「暂隐去查看页面」核对页面内容，再回右下角 HUD 或此处确认继续。"
+        )
+      ),
+      h("div", { className: "modal-ftr" }, passBtn, rejectBtn, pauseOnlyBtn)
+    );
+
+    const backdrop = h("div", { className: "backdrop" }, modal);
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) {
+        dismissReviewModalToHud();
+      }
+    });
+
+    shadow.appendChild(style);
+    shadow.appendChild(backdrop);
+    document.documentElement.appendChild(host);
+
+    reviewModalRefs = {
+      host,
+      reasonPill,
+      excerptBox,
+      noteInput
+    };
+    return reviewModalRefs;
+  }
+
+  function openReviewModal() {
+    const refs = ensureReviewModalMounted();
+    runtime.reviewModalDismissed = false;
+    refs.reasonPill.textContent = `触发原因：${
+      runtime.reviewReason || "上下文提示需要人工核验"
+    }`;
+    refs.excerptBox.textContent =
+      runtime.reviewExcerpt ||
+      runtime.latestModelPreview ||
+      "请查看当前 Gemini 回复内容并核验后再继续。";
+    refs.host.style.display = "block";
+    setTimeout(() => {
+      try {
+        refs.noteInput.focus();
+      } catch (_) {}
+    }, 50);
+  }
+
+  function closeReviewModal() {
+    if (reviewModalRefs) {
+      reviewModalRefs.host.style.display = "none";
+    }
+  }
+
+  function dismissReviewModalToHud() {
+    runtime.reviewModalDismissed = true;
+    closeReviewModal();
+    if (hudCollapsed && hudRefs && hudRefs.panel) {
+      hudCollapsed = false;
+      hudRefs.panel.classList.remove("collapsed");
+    }
+    addLog("info", "已暂隐核验弹窗，页面仍处于暂停核验状态（可随时在 HUD 确认继续）");
+    renderHud();
+  }
+
+  function enterReviewCheckpoint(reason, sig, excerpt = "") {
     clearSilenceTimer();
     runtime.reviewReason = reason;
+    runtime.reviewExcerpt = (excerpt || runtime.latestModelPreview || "").trim();
     runtime.reviewPendingSig = sig;
+    runtime.reviewModalDismissed = false;
     setPhase("WAIT_REVIEW", `待人工核验: ${reason}`);
     addLog("warn", `进入人工核验挂起点: ${reason}`);
+    if (config.reviewModalPopupEnabled !== false) {
+      openReviewModal();
+    }
+    playReviewAlertChime();
     chrome.runtime.sendMessage({
       type: "NOTIFY_EVENT",
-      title: "已挂起等待人工核验",
-      message: `${reason}。请在右下角 HUD 或侧边栏确认通过或输入批注打回重修。`
+      priority: 2,
+      title: "上下文提示需要用户核验 · 已暂停推进",
+      message: `${reason}。请在页面弹出的核验提示框中处理并确认后继续。`
     });
   }
 
-  async function approveReviewAndContinue() {
+  async function pauseOnlyFromReview() {
     if (runtime.reviewPendingSig) {
       runtime.lastReviewedSignature = runtime.reviewPendingSig;
     }
     runtime.reviewReason = "";
+    runtime.reviewExcerpt = "";
     runtime.reviewPendingSig = "";
-    runtime.consecutiveBranchHits = 0;
-    addLog("ok", "人工核验通过，继续推进主线任务");
+    runtime.reviewModalDismissed = false;
+    closeReviewModal();
+    await chrome.storage.local.set({ enabled: false });
+    setPhase("PAUSED", "已暂停自动推进，请在页面手动处理后重新启动");
+    addLog("info", "用户选择从核验弹窗转入手动暂停模式");
+    renderHud();
+  }
 
+  async function approveReviewAndContinue(userNote = "") {
+    if (runtime.reviewPendingSig) {
+      runtime.lastReviewedSignature = runtime.reviewPendingSig;
+    }
+    runtime.reviewReason = "";
+    runtime.reviewExcerpt = "";
+    runtime.reviewPendingSig = "";
+    runtime.reviewModalDismissed = false;
+    runtime.consecutiveBranchHits = 0;
+    closeReviewModal();
+    addLog("ok", "人工核验已确认，继续推进主线任务");
+
+    const cleanUserNote = String(userNote || "").trim();
     const nextPlan = resolveNextMainPrompt();
-    if (nextPlan.done) {
+    if (nextPlan.done && !cleanUserNote) {
       setPhase("COMPLETED", nextPlan.reason);
       await chrome.storage.local.set({ enabled: false });
       return;
     }
 
-    const sent = await injectAndSendPrompt(nextPlan.prompt, nextPlan.stepLabel);
+    const finalPrompt = nextPlan.done
+      ? cleanUserNote
+      : cleanUserNote
+      ? `【用户已完成核验并确认】\n${cleanUserNote}\n\n${nextPlan.prompt}`
+      : nextPlan.prompt;
+    const stepLabel = nextPlan.done ? "核验确认反馈" : nextPlan.stepLabel;
+
+    const sent = await injectAndSendPrompt(finalPrompt, stepLabel);
     if (sent) {
       runtime.replyCount += 1;
       runtime.mainStepSentCount += 1;
-      if (nextPlan.advanceQueueIndex !== null) {
+      if (!nextPlan.done && nextPlan.advanceQueueIndex !== null) {
         config.queueIndex = nextPlan.advanceQueueIndex;
         await chrome.storage.local.set({ queueIndex: nextPlan.advanceQueueIndex });
       }
@@ -1275,14 +1851,17 @@
   async function rejectReviewAndHold(critiqueNote) {
     const cleanNote =
       (critiqueNote || "").trim() ||
-      "肉眼核验未通过：请对照原版基线与工程铁律自检当前渲染/联机缺陷并彻底修正。";
+      "人工核验未通过：请对照需求与当前上下文自检缺陷并彻底修正。";
     if (runtime.reviewPendingSig) {
       runtime.lastReviewedSignature = runtime.reviewPendingSig;
     }
     runtime.reviewReason = "";
+    runtime.reviewExcerpt = "";
     runtime.reviewPendingSig = "";
+    runtime.reviewModalDismissed = false;
+    closeReviewModal();
 
-    const rejectPrompt = `【人工核验未通过 · 原地打回重修】\n核验发现以下缺陷或偏差：\n- ${cleanNote}\n\n请在不推进下一阶段的前提下直接修正上述问题，完成后重新给出实证截图/验证输出。`;
+    const rejectPrompt = `【人工核验未通过 · 原地打回重修】\n核验发现以下缺陷或偏差：\n- ${cleanNote}\n\n请在不推进下一阶段的前提下直接修正上述问题，完成后重新给出验证输出。`;
     addLog("warn", `人工打回重修 (保持步骤游标不变): ${cleanNote.slice(0, 36)}`);
     const sent = await injectAndSendPrompt(rejectPrompt, "核验打回重修");
     if (sent) {
@@ -1538,9 +2117,28 @@
     ) {
       enterReviewCheckpoint(
         `检测到视觉产物: ${runtime.latestVisualSummary}`,
-        sig
+        sig,
+        runtime.latestModelPreview
       );
       return;
+    }
+
+    if (
+      config.pauseOnUserVerification !== false &&
+      runtime.lastReviewedSignature !== sig
+    ) {
+      const verifyHit = detectUserVerificationPrompt(
+        scopedTexts,
+        config.userVerificationKeywords || DEFAULT_USER_VERIFICATION_KEYWORDS
+      );
+      if (verifyHit && verifyHit.matched) {
+        enterReviewCheckpoint(
+          `上下文提示用户核验 ("${verifyHit.matched}")`,
+          sig,
+          verifyHit.excerpt || verifyHit.snippet
+        );
+        return;
+      }
     }
 
     if (config.branchingEnabled) {
@@ -1587,7 +2185,8 @@
             runtime.branchHitCount += 1;
             enterReviewCheckpoint(
               `命中检查点 [${branchMatch.ruleName}] ("${branchMatch.matched}")`,
-              sig
+              sig,
+              branchMatch.snippet || runtime.latestModelPreview
             );
             return;
           }
@@ -2635,11 +3234,12 @@
       {
         className: "btn-pass",
         onClick: () => {
+          const note = reviewInput.value;
           reviewInput.value = "";
-          approveReviewAndContinue();
+          approveReviewAndContinue(note);
         }
       },
-      "✓ 核验通过 · 继续"
+      "✓ 确认继续"
     );
     const reviewRejectBtn = h(
       "button",
@@ -2653,12 +3253,28 @@
       },
       "✕ 打回重修"
     );
+    const reviewPopupBtn = h(
+      "button",
+      {
+        className: "btn",
+        style: "flex:0 0 auto;padding:5px 7px;",
+        title: "重新弹出居中核验提示框",
+        onClick: () => openReviewModal()
+      },
+      "🪟 弹窗"
+    );
     const reviewBox = h(
       "div",
       { className: "review-box" },
       reviewTitle,
       reviewInput,
-      h("div", { className: "review-btns" }, reviewPassBtn, reviewRejectBtn)
+      h(
+        "div",
+        { className: "review-btns" },
+        reviewPassBtn,
+        reviewRejectBtn,
+        reviewPopupBtn
+      )
     );
 
     const toggleBtn = h(
@@ -2713,6 +3329,31 @@
       "立即推进"
     );
 
+    const mountToolsBtn = h(
+      "button",
+      {
+        className: "btn",
+        title: "立即在输入框挂载已配置的 @工具 / MCP 扩展",
+        onClick: async () => {
+          const tools = parseAutoMountTools(config.autoMountToolsList);
+          if (!tools.length) {
+            addLog("warn", "请先在扩展控制台填写要自动挂载的 @工具名称");
+            return;
+          }
+          const editor = findEditor();
+          if (!editor) {
+            addLog("error", "未找到 Gemini 输入框");
+            return;
+          }
+          const mounted = await mountToolsIntoEditor(editor, tools, false);
+          if (mounted.length) {
+            addLog("ok", `已手动挂载工具: ${mounted.map((t) => "@" + t).join(" ")}`);
+          }
+        }
+      },
+      "@挂载"
+    );
+
     const reloadBtn = h(
       "button",
       {
@@ -2744,7 +3385,7 @@
       dangerBox,
       deadlockBox,
       reviewBox,
-      h("div", { className: "controls" }, toggleBtn, stepNowBtn, reloadBtn),
+      h("div", { className: "controls" }, toggleBtn, stepNowBtn, mountToolsBtn, reloadBtn),
       h(
         "div",
         { className: "grid" },
@@ -3033,10 +3674,11 @@
     if (displayPhase === "WAIT_REVIEW") {
       hudRefs.reviewBox.style.display = "flex";
       hudRefs.reviewTitle.textContent = `🔍 ${
-        runtime.reviewReason || "人工核验挂起：请肉眼确认截图或里程碑"
+        runtime.reviewReason || "人工核验挂起：请确认上下文提示后继续"
       }`;
     } else {
       hudRefs.reviewBox.style.display = "none";
+      closeReviewModal();
     }
 
     if (runtime.silenceDeadlineAt > Date.now() && lockInfo.authorized && !isBlocked) {
@@ -3249,6 +3891,7 @@
       if (shouldAutoApproveHere() || runtime.blockedApprovalKeyword) {
         tryPerformFastAutoApproval();
       }
+      tryPrefillToolsForManualTurn();
 
       const sub = detectExecutionSubstate();
       runtime.execSubstate = sub.mode;
@@ -3573,7 +4216,9 @@
       }
 
       if (msg.action === "REVIEW_APPROVE") {
-        approveReviewAndContinue().then(() => sendResponse({ ok: true }));
+        approveReviewAndContinue(msg.note || "").then(() =>
+          sendResponse({ ok: true })
+        );
         return true;
       }
 
@@ -3582,6 +4227,21 @@
           sendResponse({ ok: true })
         );
         return true;
+      }
+
+      if (msg.action === "REVIEW_PAUSE_ONLY") {
+        pauseOnlyFromReview().then(() => sendResponse({ ok: true }));
+        return true;
+      }
+
+      if (msg.action === "OPEN_REVIEW_MODAL") {
+        if (runtime.phase === "WAIT_REVIEW") {
+          openReviewModal();
+          sendResponse({ ok: true });
+        } else {
+          sendResponse({ ok: false, reason: "not in WAIT_REVIEW" });
+        }
+        return false;
       }
 
       if (msg.action === "BIND_HERE") {
@@ -3642,7 +4302,7 @@
   acquireWebLock();
   acquireScreenWakeLock();
   connectBackgroundPort();
-  addLog("info", "GeminiWatcher v1.2.3 已挂载 (上下文压缩保护 + 会话死锁熔断)");
+  addLog("info", "GeminiWatcher v1.2.4 已挂载 (上下文核验弹窗 + 压缩保护 + 死锁熔断)");
   initConfigSync();
   startDomObserver();
   startLifecycleTicker();
