@@ -4,19 +4,63 @@
  * 核心能力：
  * 1. 多重防休眠 (Anti-Sleep)：Web Locks + Screen WakeLock + 极低增益静音 WebAudio + SW 长连接心跳
  * 2. 状态机与网络抗抖动：融合 MAIN-world 上游 HTTP 流事件 + DOM MutationObserver，识别网络抖动、报错横幅与假死
- * 3. 失活自愈与无缝续接：刷新前保存会话进度快照，刷新加载后自动校验最后一条消息并续接未完成轮次
- * 4. Shadow DOM 实时仪表盘：零 TrustedHTML 冲突（纯 DOM 构建），直观展示状态、上下文规模、连接/RTT、上游流速率与日志
+ * 3. 条件分支路由引擎 (Conditional Branching)：根据上游最新回复的关键词组合或正则特征动态选择追问模板、原地拦截修正、跳步或停机
+ * 4. 失活自愈与无缝续接：刷新前保存会话进度快照，刷新加载后自动校验最后一条消息并续接未完成轮次
+ * 5. Shadow DOM 实时仪表盘：零 TrustedHTML 冲突（纯 DOM 构建），直观展示状态、分支命中、上下文规模、连接/RTT、上游流速率与日志
  */
 (() => {
   if (window.__GEMINI_WATCHER_CONTENT_ACTIVE__) return;
   window.__GEMINI_WATCHER_CONTENT_ACTIVE__ = true;
 
+  const DEFAULT_BRANCH_RULES = [
+    {
+      id: "rule_error_fix",
+      name: "报错/异常原地修复",
+      enabled: true,
+      matchType: "keywords",
+      pattern:
+        "Traceback (most recent call last), SyntaxError:, TypeError:, ReferenceError:, CompilerError, Build failed, 编译失败, 运行报错, fatal error:",
+      action: "inject_hold",
+      targetStep: 1,
+      template:
+        "检测到上一轮回复中存在报错或异常（命中 `{{matched}}`）：\n> {{snippet}}\n\n请直接定位根因并输出修复后的完整代码与验证步骤，解决前暂不进入下一阶段。"
+    },
+    {
+      id: "rule_anti_lazy",
+      name: "反偷懒省略追责补全",
+      enabled: true,
+      matchType: "regex",
+      pattern:
+        "(\\/\\/\\s*\\.\\.\\.\\s*(其余|剩余|省略|略)|#\\s*\\.\\.\\.\\s*(其余|剩余|省略|略)|\\/\\*\\s*\\.\\.\\.\\s*\\*\\/|其余代码保持不变|此处省略具体实现|TODO:\\s*implement)",
+      action: "inject_hold",
+      targetStep: 1,
+      template:
+        "检测到上一轮输出包含省略占位符（`{{matched}}`）。请不要省略任何逻辑，直接补全完整、可直接编译运行的实现代码。"
+    },
+    {
+      id: "rule_auto_decide",
+      name: "遇到询问方案自动拍板",
+      enabled: false,
+      matchType: "keywords",
+      pattern:
+        "请告诉我你的选择, 你更倾向于哪种方案, 请确认是否继续, 需要我先实现哪一个",
+      action: "inject_hold",
+      targetStep: 1,
+      template:
+        "请直接采用工程架构最稳健、完整度最高的最优方案立刻执行，无需等待人工二次确认。"
+    }
+  ];
+
   const DEFAULT_CONFIG = {
     enabled: false,
     mode: "loop", // "loop" | "queue"
     loopPrompt: "请继续推进下一步，保持上下文连贯，直接给出完整具体的实现。",
-    queueText: "第一步：梳理整体架构与关键边界条件\n---\n第二步：实现核心模块完整代码并自检潜在缺陷\n---\n第三步：补充极端场景容错与验证用例",
+    queueText:
+      "第一步：梳理整体架构与关键边界条件\n---\n第二步：实现核心模块完整代码并自检潜在缺陷\n---\n第三步：补充极端场景容错与验证用例",
     queueIndex: 0,
+    branchingEnabled: true,
+    maxConsecutiveBranchHits: 3,
+    branchRules: DEFAULT_BRANCH_RULES,
     stopKeywords: "[TASK_DONE], [全部完成]",
     silenceMs: 3500,
     maxReplies: 20,
@@ -38,6 +82,9 @@
     replyCount: 0,
     reloadCount: 0,
     localRetryCount: 0,
+    branchHitCount: 0,
+    consecutiveBranchHits: 0,
+    lastMatchedRuleName: "",
     lastActivityAt: Date.now(),
     lastMutationAt: Date.now(),
     silenceDeadlineAt: 0,
@@ -130,7 +177,7 @@
       .filter(Boolean);
   }
 
-  function parseStopKeywords(raw) {
+  function parseCommaTerms(raw) {
     if (!raw || !raw.trim()) return [];
     return raw
       .split(/[,，\n]/)
@@ -149,6 +196,146 @@
   function extractConversationId() {
     const m = location.pathname.match(/\/app\/([a-zA-Z0-9_-]+)/);
     return m ? m[1] : "";
+  }
+
+  function extractContextSnippet(fullText, index, matchLen) {
+    const start = Math.max(0, index - 60);
+    const end = Math.min(fullText.length, index + matchLen + 80);
+    const prefix = start > 0 ? "..." : "";
+    const suffix = end < fullText.length ? "..." : "";
+    return (
+      prefix +
+      fullText
+        .slice(start, end)
+        .replace(/\s+/g, " ")
+        .trim() +
+      suffix
+    );
+  }
+
+  function compileSafeRegex(patternStr) {
+    const raw = (patternStr || "").trim();
+    if (!raw) return null;
+    try {
+      const slashMatch = raw.match(/^\/([\s\S]+)\/([gimsuy]*)$/);
+      if (slashMatch) {
+        const cleanFlags = slashMatch[2].replace(/g/g, "");
+        return new RegExp(slashMatch[1], cleanFlags || "i");
+      }
+      return new RegExp(raw, "i");
+    } catch (err) {
+      addLog("warn", `正则语法无效 (${raw.slice(0, 24)}): ${err.message}`);
+      return null;
+    }
+  }
+
+  function renderBranchTemplate(templateStr, vars) {
+    const raw = (templateStr || "").trim();
+    if (!raw) return DEFAULT_CONFIG.loopPrompt;
+    return raw.replace(
+      /\{\{\s*(matched|snippet|step|turn|rule)\s*\}\}/g,
+      (_full, key) => {
+        const val = vars[key];
+        return val !== undefined && val !== null ? String(val) : "";
+      }
+    );
+  }
+
+  /**
+   * 评估上游最新回复是否命中条件分支规则
+   * 按规则列表从上到下按优先级匹配第一条命中的启用规则
+   */
+  function evaluateBranchRules(latestModelText) {
+    if (!config.branchingEnabled || !latestModelText) return null;
+    const rules = Array.isArray(config.branchRules) ? config.branchRules : [];
+    if (!rules.length) return null;
+
+    const lowerText = latestModelText.toLowerCase();
+    const currentStepNum = (Number(config.queueIndex) || 0) + 1;
+    const nextTurnNum = runtime.replyCount + 1;
+
+    for (const rule of rules) {
+      if (!rule || !rule.enabled || !rule.pattern || !String(rule.pattern).trim()) {
+        continue;
+      }
+
+      const matchType = rule.matchType || "keywords";
+      let hit = null;
+
+      if (matchType === "keywords") {
+        const terms = parseCommaTerms(rule.pattern);
+        for (const term of terms) {
+          const idx = lowerText.indexOf(term.toLowerCase());
+          if (idx !== -1) {
+            const actualMatched = latestModelText.slice(idx, idx + term.length);
+            hit = {
+              matched: actualMatched,
+              snippet: extractContextSnippet(latestModelText, idx, term.length)
+            };
+            break;
+          }
+        }
+      } else if (matchType === "all_keywords") {
+        const terms = parseCommaTerms(rule.pattern);
+        if (terms.length > 0) {
+          let allFound = true;
+          let firstIdx = -1;
+          let firstLen = 0;
+          for (const term of terms) {
+            const idx = lowerText.indexOf(term.toLowerCase());
+            if (idx === -1) {
+              allFound = false;
+              break;
+            }
+            if (firstIdx === -1) {
+              firstIdx = idx;
+              firstLen = term.length;
+            }
+          }
+          if (allFound) {
+            hit = {
+              matched: terms.join(" + "),
+              snippet: extractContextSnippet(latestModelText, firstIdx, firstLen)
+            };
+          }
+        }
+      } else if (matchType === "regex") {
+        const rx = compileSafeRegex(rule.pattern);
+        if (rx) {
+          const m = rx.exec(latestModelText);
+          if (m && m[0]) {
+            hit = {
+              matched: m[0].slice(0, 80),
+              snippet: extractContextSnippet(latestModelText, m.index, m[0].length)
+            };
+          }
+        }
+      }
+
+      if (hit) {
+        const ruleName = (rule.name || "未命名规则").trim();
+        const action = rule.action || "inject_hold";
+        const renderedPrompt = renderBranchTemplate(rule.template, {
+          matched: hit.matched,
+          snippet: hit.snippet,
+          step: currentStepNum,
+          turn: nextTurnNum,
+          rule: ruleName
+        });
+
+        return {
+          rule,
+          ruleName,
+          action,
+          targetStep: Math.max(1, Number(rule.targetStep) || 1),
+          matched: hit.matched,
+          snippet: hit.snippet,
+          prompt: renderedPrompt
+        };
+      }
+    }
+
+    return null;
   }
 
   // ==================== 1. 多重防休眠保活层 (Multi-Layer Anti-Sleep) ====================
@@ -189,8 +376,8 @@
         const osc = audioCtx.createOscillator();
         const gain = audioCtx.createGain();
         osc.type = "sine";
-        osc.frequency.value = 1; // 1Hz 次声频段
-        gain.gain.value = 0.00001; // -100dB 完全静音不可闻，但阻止 Chromium 后台节流定时器
+        osc.frequency.value = 1;
+        gain.gain.value = 0.00001;
         osc.connect(gain);
         gain.connect(audioCtx.destination);
         osc.start();
@@ -231,7 +418,6 @@
     }
   });
 
-  // 与 Service Worker 建立双向心跳连接
   function connectBackgroundPort() {
     try {
       port = chrome.runtime.connect({ name: "gemini-watcher-keepalive" });
@@ -272,13 +458,17 @@
   function queryUserElements() {
     const primary = document.querySelectorAll("user-query");
     if (primary.length) return Array.from(primary);
-    return Array.from(document.querySelectorAll(".user-query-container, [data-test-id='user-query']"));
+    return Array.from(
+      document.querySelectorAll(".user-query-container, [data-test-id='user-query']")
+    );
   }
 
   function queryModelElements() {
     const primary = document.querySelectorAll("model-response");
     if (primary.length) return Array.from(primary);
-    return Array.from(document.querySelectorAll(".response-container, message-content"));
+    return Array.from(
+      document.querySelectorAll(".response-container, message-content")
+    );
   }
 
   function isStopButtonVisible() {
@@ -288,7 +478,9 @@
     for (const el of candidates) {
       if (el && el.offsetParent !== null) return true;
     }
-    const matStop = document.querySelector('button mat-icon[data-mat-icon-name="stop"]');
+    const matStop = document.querySelector(
+      'button mat-icon[data-mat-icon-name="stop"]'
+    );
     if (matStop && matStop.offsetParent !== null) return true;
     return false;
   }
@@ -310,7 +502,9 @@
   }
 
   function detectPageErrorBanner() {
-    const snack = document.querySelector("mat-snack-bar-container, simple-snack-bar, .error-banner");
+    const snack = document.querySelector(
+      "mat-snack-bar-container, simple-snack-bar, .error-banner"
+    );
     if (snack && snack.offsetParent !== null) {
       const txt = (snack.innerText || "").trim();
       if (
@@ -344,6 +538,7 @@
     ) {
       addLog("info", `检测到会话路由切换 (${currentId.slice(0, 8)})`);
       runtime.awaitingReplyForTurn = false;
+      runtime.consecutiveBranchHits = 0;
     }
     runtime.convId = currentId;
     if (currentId) runtime.lastObservedConvId = currentId;
@@ -392,6 +587,9 @@
 
   function buildTelemetrySummary() {
     const steps = parseQueueSteps(config.queueText);
+    const activeRules = Array.isArray(config.branchRules)
+      ? config.branchRules.filter((r) => r && r.enabled).length
+      : 0;
     return {
       monitoringActive: Boolean(config.enabled),
       phase: runtime.phase,
@@ -400,6 +598,12 @@
       replyCount: runtime.replyCount,
       maxReplies: config.maxReplies,
       reloadCount: runtime.reloadCount,
+      branchingEnabled: Boolean(config.branchingEnabled),
+      activeBranchRules: activeRules,
+      branchHitCount: runtime.branchHitCount,
+      consecutiveBranchHits: runtime.consecutiveBranchHits,
+      maxConsecutiveBranchHits: Number(config.maxConsecutiveBranchHits) || 3,
+      lastMatchedRuleName: runtime.lastMatchedRuleName,
       mode: config.mode,
       queueIndex: config.queueIndex,
       queueTotal: steps.length,
@@ -441,7 +645,7 @@
     return null;
   }
 
-  async function injectAndSendPrompt(promptText) {
+  async function injectAndSendPrompt(promptText, statusPrefix = "") {
     if (runtime.isSendingLock) return false;
     runtime.isSendingLock = true;
 
@@ -457,7 +661,10 @@
         return false;
       }
 
-      setPhase("SENDING", "正在写入指令并触发发送...");
+      setPhase(
+        "SENDING",
+        statusPrefix ? `${statusPrefix} · 正在写入指令...` : "正在写入指令并触发发送..."
+      );
       editor.focus();
 
       const sel = window.getSelection();
@@ -475,9 +682,12 @@
 
       if (!inserted || !(editor.innerText || "").trim()) {
         while (editor.firstChild) editor.removeChild(editor.firstChild);
-        const p = document.createElement("p");
-        p.textContent = promptText;
-        editor.appendChild(p);
+        const lines = String(promptText).split("\n");
+        for (const line of lines) {
+          const p = document.createElement("p");
+          p.textContent = line || " ";
+          editor.appendChild(p);
+        }
         editor.dispatchEvent(
           new InputEvent("input", {
             bubbles: true,
@@ -514,8 +724,19 @@
       runtime.awaitingReplyForTurn = true;
       runtime.lastActivityAt = Date.now();
       runtime.streamStartChars = 0;
-      setPhase("WAITING_UPSTREAM", "指令已发出，等待上游首包响应...");
-      addLog("ok", `已发送 (${promptText.slice(0, 32)}${promptText.length > 32 ? "..." : ""})`);
+      setPhase(
+        "WAITING_UPSTREAM",
+        statusPrefix
+          ? `${statusPrefix} · 等待上游响应...`
+          : "指令已发出，等待上游首包响应..."
+      );
+      const flatPreview = promptText.replace(/\s+/g, " ");
+      addLog(
+        "ok",
+        `${statusPrefix ? `[${statusPrefix}] ` : ""}已发送 (${flatPreview.slice(0, 34)}${
+          flatPreview.length > 34 ? "..." : ""
+        })`
+      );
       return true;
     } finally {
       setTimeout(() => {
@@ -524,10 +745,10 @@
     }
   }
 
-  // ==================== 4. 推进决策引擎与终止守卫 ====================
+  // ==================== 4. 推进决策引擎（含条件分支路由与终止守卫） ====================
   function checkStopKeywordsMatched(latestModelText) {
     if (!latestModelText) return "";
-    const keywords = parseStopKeywords(config.stopKeywords);
+    const keywords = parseCommaTerms(config.stopKeywords);
     for (const kw of keywords) {
       if (kw && latestModelText.includes(kw)) return kw;
     }
@@ -539,20 +760,23 @@
       const steps = parseQueueSteps(config.queueText);
       const idx = Number(config.queueIndex) || 0;
       if (idx >= steps.length) {
-        return { done: true, reason: `任务队列已全部执行完毕 (共 ${steps.length} 步)` };
+        return {
+          done: true,
+          reason: `任务队列已全部执行完毕 (共 ${steps.length} 步)`
+        };
       }
       return {
         done: false,
         prompt: steps[idx],
         advanceQueueIndex: idx + 1,
-        stepLabel: `${idx + 1}/${steps.length}`
+        stepLabel: `队列 ${idx + 1}/${steps.length}`
       };
     }
     return {
       done: false,
       prompt: (config.loopPrompt || DEFAULT_CONFIG.loopPrompt).trim(),
       advanceQueueIndex: null,
-      stepLabel: `${runtime.replyCount + 1}/${config.maxReplies}`
+      stepLabel: `循环 ${runtime.replyCount + 1}/${config.maxReplies}`
     };
   }
 
@@ -641,13 +865,13 @@
       return;
     }
 
-    // 确认模型完成了一轮全新回答：解除等待标记并清零连续错误/刷新计数
+    // 确认模型完成了一轮全新回答：解除等待标记并清零连续网络错误/刷新计数
     runtime.lastModelSignature = sig;
     runtime.awaitingReplyForTurn = false;
     runtime.localRetryCount = 0;
     runtime.reloadCount = 0;
 
-    // 5. 检查终止关键词
+    // 5. 检查全局终止关键词
     const matchedStop = checkStopKeywordsMatched(latestModelText);
     if (matchedStop) {
       setPhase("COMPLETED", `命中完成标志 "${matchedStop}"，已自动停机`);
@@ -661,7 +885,7 @@
       return;
     }
 
-    // 6. 检查最大推进轮数
+    // 6. 检查最大推进总轮数
     if (runtime.replyCount >= Number(config.maxReplies || 20)) {
       setPhase("COMPLETED", `已达到最大推进轮数 (${config.maxReplies})，自动停机`);
       addLog("warn", `达到最大轮数上限 ${config.maxReplies}，停止自动应答`);
@@ -674,7 +898,118 @@
       return;
     }
 
-    // 7. 取出下一条指令并发送
+    // 7. 评估条件分支路由引擎 (Conditional Branching)
+    const branchMatch = evaluateBranchRules(latestModelText);
+    if (branchMatch) {
+      runtime.lastMatchedRuleName = branchMatch.ruleName;
+
+      if (branchMatch.action === "stop") {
+        runtime.branchHitCount += 1;
+        setPhase(
+          "COMPLETED",
+          `命中条件停机规则 [${branchMatch.ruleName}] ("${branchMatch.matched}")`
+        );
+        addLog("ok", `分支规则 [${branchMatch.ruleName}] 触发自动停机`);
+        await chrome.storage.local.set({ enabled: false });
+        chrome.runtime.sendMessage({
+          type: "NOTIFY_EVENT",
+          title: `分支规则触发停机: ${branchMatch.ruleName}`,
+          message: `命中特征 "${branchMatch.matched}"，已自动结束推进。`
+        });
+        return;
+      }
+
+      if (branchMatch.action === "inject_hold") {
+        const maxHold = Math.max(1, Number(config.maxConsecutiveBranchHits) || 3);
+        if (runtime.consecutiveBranchHits >= maxHold) {
+          setPhase(
+            "PAUSED",
+            `分支 [${branchMatch.ruleName}] 连续原地修正达 ${maxHold} 次上限，已暂停防死循环`
+          );
+          addLog(
+            "error",
+            `规则 [${branchMatch.ruleName}] 连续触发 ${maxHold} 次仍未消除特征 "${branchMatch.matched}"，自动暂停请求人工介入`
+          );
+          await chrome.storage.local.set({ enabled: false });
+          chrome.runtime.sendMessage({
+            type: "NOTIFY_EVENT",
+            title: "分支修正达连续上限，已暂停",
+            message: `规则 [${branchMatch.ruleName}] 连续触发 ${maxHold} 次仍命中 "${branchMatch.matched}"。`
+          });
+          return;
+        }
+
+        const nextHoldIdx = runtime.consecutiveBranchHits + 1;
+        const label = `分支:${branchMatch.ruleName} (${nextHoldIdx}/${maxHold})`;
+        addLog(
+          "warn",
+          `命中 [${branchMatch.ruleName}] ("${branchMatch.matched}") -> 原地追问修正 (${nextHoldIdx}/${maxHold})`
+        );
+
+        const sent = await injectAndSendPrompt(branchMatch.prompt, label);
+        if (sent) {
+          runtime.replyCount += 1;
+          runtime.branchHitCount += 1;
+          runtime.consecutiveBranchHits = nextHoldIdx;
+          renderHud();
+        }
+        return;
+      }
+
+      if (branchMatch.action === "inject_advance") {
+        const label = `分支推进:${branchMatch.ruleName}`;
+        addLog(
+          "info",
+          `命中 [${branchMatch.ruleName}] ("${branchMatch.matched}") -> 发送分支模板并推进步骤`
+        );
+        const sent = await injectAndSendPrompt(branchMatch.prompt, label);
+        if (sent) {
+          runtime.replyCount += 1;
+          runtime.branchHitCount += 1;
+          runtime.consecutiveBranchHits = 0;
+          if (config.mode === "queue") {
+            const steps = parseQueueSteps(config.queueText);
+            const nextIdx = Math.min(steps.length, (Number(config.queueIndex) || 0) + 1);
+            config.queueIndex = nextIdx;
+            await chrome.storage.local.set({ queueIndex: nextIdx });
+          }
+          renderHud();
+        }
+        return;
+      }
+
+      if (branchMatch.action === "goto_step") {
+        const steps = parseQueueSteps(config.queueText);
+        const targetIdx = Math.max(
+          0,
+          Math.min(Math.max(0, steps.length - 1), branchMatch.targetStep - 1)
+        );
+        const label = `分支跳至第${targetIdx + 1}步:${branchMatch.ruleName}`;
+        addLog(
+          "warn",
+          `命中 [${branchMatch.ruleName}] ("${branchMatch.matched}") -> 发送模板并将队列游标跳转至第 ${
+            targetIdx + 1
+          } 步`
+        );
+        const sent = await injectAndSendPrompt(branchMatch.prompt, label);
+        if (sent) {
+          runtime.replyCount += 1;
+          runtime.branchHitCount += 1;
+          runtime.consecutiveBranchHits = 0;
+          if (config.mode === "queue") {
+            config.queueIndex = targetIdx;
+            await chrome.storage.local.set({ queueIndex: targetIdx });
+          }
+          renderHud();
+        }
+        return;
+      }
+    }
+
+    // 8. 未命中任何分支拦截规则：重置连续修正计数，执行常规队列/循环推进
+    runtime.consecutiveBranchHits = 0;
+    runtime.lastMatchedRuleName = "";
+
     const nextPlan = resolveNextPrompt();
     if (nextPlan.done) {
       setPhase("COMPLETED", nextPlan.reason);
@@ -688,7 +1023,7 @@
       return;
     }
 
-    const sent = await injectAndSendPrompt(nextPlan.prompt);
+    const sent = await injectAndSendPrompt(nextPlan.prompt, nextPlan.stepLabel);
     if (sent) {
       runtime.replyCount += 1;
       if (nextPlan.advanceQueueIndex !== null) {
@@ -713,18 +1048,27 @@
     const maxLocalRetries = Number(config.retryBeforeReload ?? 1);
     if (runtime.localRetryCount < maxLocalRetries) {
       runtime.localRetryCount += 1;
-      setPhase("SENDING", `尝试原地重试 (${runtime.localRetryCount}/${maxLocalRetries})...`);
+      setPhase(
+        "SENDING",
+        `尝试原地重试 (${runtime.localRetryCount}/${maxLocalRetries})...`
+      );
       const btn = retryBtn || findRetryButton();
       if (btn) {
-        addLog("warn", `点击页面原地重试按钮 (${runtime.localRetryCount}/${maxLocalRetries})`);
+        addLog(
+          "warn",
+          `点击页面原地重试按钮 (${runtime.localRetryCount}/${maxLocalRetries})`
+        );
         runtime.awaitingReplyForTurn = true;
         runtime.lastActivityAt = Date.now();
         btn.click();
         return;
       }
       if (runtime.lastSentPrompt) {
-        addLog("warn", `重新注入上一条指令 (${runtime.localRetryCount}/${maxLocalRetries})`);
-        await injectAndSendPrompt(runtime.lastSentPrompt);
+        addLog(
+          "warn",
+          `重新注入上一条指令 (${runtime.localRetryCount}/${maxLocalRetries})`
+        );
+        await injectAndSendPrompt(runtime.lastSentPrompt, "异常重发");
         return;
       }
     }
@@ -738,9 +1082,12 @@
       return;
     }
     if (!runtime.convId) {
-      addLog("warn", "当前 URL 尚未生成会话 ID (/app/<id>)，刷新会丢失上下文，仅尝试原地重发");
+      addLog(
+        "warn",
+        "当前 URL 尚未生成会话 ID (/app/<id>)，刷新会丢失上下文，仅尝试原地重发"
+      );
       if (runtime.lastSentPrompt) {
-        await injectAndSendPrompt(runtime.lastSentPrompt);
+        await injectAndSendPrompt(runtime.lastSentPrompt, "无ID保护重发");
       }
       return;
     }
@@ -755,6 +1102,8 @@
       snapshot: {
         reloadCount: runtime.reloadCount,
         replyCount: runtime.replyCount,
+        branchHitCount: runtime.branchHitCount,
+        consecutiveBranchHits: runtime.consecutiveBranchHits,
         lastSentPrompt: runtime.lastSentPrompt,
         userCount: runtime.userTurns,
         modelCount: runtime.modelTurns
@@ -779,7 +1128,6 @@
     return { online: navigator.onLine, rttMs: 0 };
   }
 
-  // 页面刷新加载后的无缝会话续接逻辑
   async function attemptPostReloadRecovery() {
     let idRes = null;
     try {
@@ -809,9 +1157,14 @@
 
     runtime.reloadCount = Number(record.reloadCount) || 1;
     runtime.replyCount = Number(record.replyCount) || 0;
+    runtime.branchHitCount = Number(record.branchHitCount) || 0;
+    runtime.consecutiveBranchHits = Number(record.consecutiveBranchHits) || 0;
     runtime.lastSentPrompt = record.lastSentPrompt || "";
 
-    addLog("warn", `自愈刷新后恢复会话 (第 ${runtime.reloadCount} 次刷新，原因为: ${record.reason})`);
+    addLog(
+      "warn",
+      `自愈刷新后恢复会话 (第 ${runtime.reloadCount} 次刷新，原因为: ${record.reason})`
+    );
     if (!config.enabled) return;
 
     setPhase("RECOVERING", "等待 Gemini 历史对话 DOM 水合加载...");
@@ -843,13 +1196,13 @@
       }
       if (runtime.lastSentPrompt) {
         addLog("ok", "恢复完成：补发刷新前中断的指令");
-        await injectAndSendPrompt(runtime.lastSentPrompt);
+        await injectAndSendPrompt(runtime.lastSentPrompt, "刷新续发");
         return;
       }
     }
 
     if (latestModelText) {
-      addLog("ok", "恢复完成：模型上一轮回复已就绪，即将衔接下一轮推进");
+      addLog("ok", "恢复完成：模型上一轮回复已就绪，即将评估分支与下一轮推进");
       scheduleTurnEvaluation(2200);
     } else {
       setPhase("IDLE", "会话已恢复，等待指令");
@@ -903,7 +1256,9 @@
         if (data.totalBytes) runtime.upstreamBytes = data.totalBytes;
         addLog(
           "ok",
-          `上游流结束 (HTTP ${runtime.upstreamHttpStatus}, ${(runtime.upstreamBytes / 1024).toFixed(1)} KB, TTFB ${runtime.upstreamTtfbMs}ms)`
+          `上游流结束 (HTTP ${runtime.upstreamHttpStatus}, ${(
+            runtime.upstreamBytes / 1024
+          ).toFixed(1)} KB, TTFB ${runtime.upstreamTtfbMs}ms)`
         );
         if (config.enabled) {
           scheduleTurnEvaluation();
@@ -982,7 +1337,7 @@
     style.textContent = `
       :host { all: initial; }
       .panel {
-        width: 340px;
+        width: 344px;
         background: rgba(15, 23, 42, 0.94);
         backdrop-filter: blur(12px);
         color: #e2e8f0;
@@ -1070,7 +1425,7 @@
       .card-full { grid-column: 1 / -1; }
       .card-title { font-size: 10px; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.4px; margin-bottom: 3px; }
       .metric { font-size: 11.5px; font-weight: 600; color: #f1f5f9; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-      .sub { font-size: 10.5px; color: #94a3b8; margin-top: 2px; }
+      .sub { font-size: 10.5px; color: #94a3b8; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .preview-box {
         font-size: 11px;
         color: #cbd5e1;
@@ -1122,7 +1477,7 @@
       "button",
       {
         className: "icon-btn",
-        title: "打开侧边栏完整配置",
+        title: "打开侧边栏配置与条件分支编辑器",
         onClick: (e) => {
           e.stopPropagation();
           chrome.runtime.sendMessage({ type: "OPEN_SIDEPANEL" });
@@ -1157,6 +1512,7 @@
             runtime.replyCount = 0;
             runtime.reloadCount = 0;
             runtime.localRetryCount = 0;
+            runtime.consecutiveBranchHits = 0;
             runtime.lastActivityAt = Date.now();
             ensureSilentAudioKeepAlive();
           }
@@ -1170,15 +1526,41 @@
       "button",
       {
         className: "btn",
-        title: "立即发送下一条推进指令",
+        title: "立即评估分支规则或发送下一条推进指令",
         onClick: async () => {
           ensureSilentAudioKeepAlive();
+          const latestText = scanConversationContext();
+          const branchMatch = evaluateBranchRules(latestText);
+          if (branchMatch && branchMatch.action !== "stop") {
+            const ok = await injectAndSendPrompt(
+              branchMatch.prompt,
+              `手动分支:${branchMatch.ruleName}`
+            );
+            if (ok) {
+              runtime.branchHitCount += 1;
+              if (branchMatch.action === "inject_advance" && config.mode === "queue") {
+                const steps = parseQueueSteps(config.queueText);
+                await chrome.storage.local.set({
+                  queueIndex: Math.min(steps.length, (Number(config.queueIndex) || 0) + 1)
+                });
+              } else if (branchMatch.action === "goto_step" && config.mode === "queue") {
+                const steps = parseQueueSteps(config.queueText);
+                const targetIdx = Math.max(
+                  0,
+                  Math.min(Math.max(0, steps.length - 1), branchMatch.targetStep - 1)
+                );
+                await chrome.storage.local.set({ queueIndex: targetIdx });
+              }
+            }
+            return;
+          }
+
           const plan = resolveNextPrompt();
           if (plan.done) {
             addLog("warn", plan.reason);
             return;
           }
-          const ok = await injectAndSendPrompt(plan.prompt);
+          const ok = await injectAndSendPrompt(plan.prompt, plan.stepLabel);
           if (ok && plan.advanceQueueIndex !== null) {
             await chrome.storage.local.set({ queueIndex: plan.advanceQueueIndex });
           }
@@ -1205,7 +1587,7 @@
     const ctxMetric = h("div", { className: "metric" }, "U:0 / M:0");
     const ctxSub = h("div", { className: "sub" }, "0 字 ≈ 0 Tok");
     const progMetric = h("div", { className: "metric" }, "0 / 20 轮");
-    const progSub = h("div", { className: "sub" }, "会话: 未分配");
+    const progSub = h("div", { className: "sub" }, "分支: 就绪");
 
     const previewHeader = h("div", { className: "card-title" }, "上游最新回复摘要");
     const previewBox = h("div", { className: "preview-box" }, "等待模型输出...");
@@ -1219,16 +1601,50 @@
       h(
         "div",
         { className: "grid" },
-        h("div", { className: "card" }, h("div", { className: "card-title" }, "连接 & 防休眠"), connMetric, connSub),
-        h("div", { className: "card" }, h("div", { className: "card-title" }, "上游流通道"), upstreamMetric, upstreamSub),
-        h("div", { className: "card" }, h("div", { className: "card-title" }, "上下文规模"), ctxMetric, ctxSub),
-        h("div", { className: "card" }, h("div", { className: "card-title" }, "推进进度"), progMetric, progSub),
+        h(
+          "div",
+          { className: "card" },
+          h("div", { className: "card-title" }, "连接 & 防休眠"),
+          connMetric,
+          connSub
+        ),
+        h(
+          "div",
+          { className: "card" },
+          h("div", { className: "card-title" }, "上游流通道"),
+          upstreamMetric,
+          upstreamSub
+        ),
+        h(
+          "div",
+          { className: "card" },
+          h("div", { className: "card-title" }, "上下文规模"),
+          ctxMetric,
+          ctxSub
+        ),
+        h(
+          "div",
+          { className: "card" },
+          h("div", { className: "card-title" }, "推进 & 条件路由"),
+          progMetric,
+          progSub
+        ),
         h("div", { className: "card card-full" }, previewHeader, previewBox),
-        h("div", { className: "card card-full" }, h("div", { className: "card-title" }, "实时状态流日志"), logList)
+        h(
+          "div",
+          { className: "card card-full" },
+          h("div", { className: "card-title" }, "实时状态流日志"),
+          logList
+        )
       )
     );
 
-    const panel = h("div", { className: hudCollapsed ? "panel collapsed" : "panel" }, header, body);
+    const panel = h(
+      "div",
+      { className: hudCollapsed ? "panel collapsed" : "panel" },
+      header,
+      body
+    );
     shadow.appendChild(style);
     shadow.appendChild(panel);
     document.documentElement.appendChild(host);
@@ -1278,8 +1694,14 @@
       if (!dragging) return;
       const dx = e.clientX - startX;
       const dy = e.clientY - startY;
-      const nextRight = Math.max(6, Math.min(window.innerWidth - 120, origRight - dx));
-      const nextBottom = Math.max(6, Math.min(window.innerHeight - 60, origBottom - dy));
+      const nextRight = Math.max(
+        6,
+        Math.min(window.innerWidth - 120, origRight - dx)
+      );
+      const nextBottom = Math.max(
+        6,
+        Math.min(window.innerHeight - 60, origBottom - dy)
+      );
       host.style.right = `${nextRight}px`;
       host.style.bottom = `${nextBottom}px`;
     });
@@ -1360,7 +1782,11 @@
     const locks = [
       runtime.swConnected ? "SW✓" : "SW×",
       runtime.webLockHeld ? "Lock✓" : "Lock×",
-      runtime.audioLockRunning ? "Audio✓" : config.audioKeepAlive ? "Audio待点" : "Audio关"
+      runtime.audioLockRunning
+        ? "Audio✓"
+        : config.audioKeepAlive
+        ? "Audio待点"
+        : "Audio关"
     ].join(" ");
     hudRefs.connSub.textContent = locks;
 
@@ -1390,14 +1816,32 @@
 
     if (config.mode === "queue") {
       const steps = parseQueueSteps(config.queueText);
-      hudRefs.progMetric.textContent = `队列 ${Math.min(config.queueIndex, steps.length)}/${steps.length}`;
+      hudRefs.progMetric.textContent = `队列 ${Math.min(
+        config.queueIndex,
+        steps.length
+      )}/${steps.length} · 轮${runtime.replyCount}`;
     } else {
       hudRefs.progMetric.textContent = `循环 ${runtime.replyCount}/${config.maxReplies}`;
     }
-    hudRefs.progSub.textContent = runtime.convId
-      ? `ID:${runtime.convId.slice(0, 8)} · 刷:${runtime.reloadCount}`
-      : "⚠️新对话(未落盘URL)";
-    hudRefs.progSub.style.color = runtime.convId ? "#94a3b8" : "#fbbf24";
+
+    const activeRules = Array.isArray(config.branchRules)
+      ? config.branchRules.filter((r) => r && r.enabled).length
+      : 0;
+
+    if (!runtime.convId) {
+      hudRefs.progSub.textContent = "⚠️新对话(未落盘URL)";
+      hudRefs.progSub.style.color = "#fbbf24";
+    } else if (runtime.consecutiveBranchHits > 0) {
+      const maxHold = Math.max(1, Number(config.maxConsecutiveBranchHits) || 3);
+      hudRefs.progSub.textContent = `分支修正 ${runtime.consecutiveBranchHits}/${maxHold}: ${runtime.lastMatchedRuleName}`;
+      hudRefs.progSub.style.color = "#38bdf8";
+    } else {
+      const branchText = config.branchingEnabled
+        ? `路由:${activeRules}条(命中${runtime.branchHitCount})`
+        : "路由:关";
+      hudRefs.progSub.textContent = `${branchText} · 刷:${runtime.reloadCount}`;
+      hudRefs.progSub.style.color = "#94a3b8";
+    }
 
     const speedInfo =
       runtime.upstreamState === "STREAMING" && runtime.streamCharsPerSec > 0
@@ -1484,7 +1928,13 @@
   // ==================== 9. 配置同步与外部命令监听 ====================
   function initConfigSync() {
     chrome.storage.local.get(DEFAULT_CONFIG, async (saved) => {
-      config = { ...DEFAULT_CONFIG, ...saved };
+      config = {
+        ...DEFAULT_CONFIG,
+        ...saved,
+        branchRules: Array.isArray(saved.branchRules)
+          ? saved.branchRules
+          : DEFAULT_BRANCH_RULES
+      };
       if (config.enabled) {
         setPhase("IDLE", "监控已激活，正在评估会话状态...");
         ensureSilentAudioKeepAlive();
@@ -1515,6 +1965,7 @@
       if (changes.enabled) {
         if (config.enabled) {
           runtime.lastActivityAt = Date.now();
+          runtime.consecutiveBranchHits = 0;
           ensureSilentAudioKeepAlive();
           addLog("ok", "已启用自动监控与持续推进");
           setPhase("IDLE", "已启用，正在检查当前对话轮次...");
@@ -1534,12 +1985,39 @@
       if (!msg || !msg.action) return;
       if (msg.action === "STEP_NOW") {
         (async () => {
+          const latestText = scanConversationContext();
+          const branchMatch = evaluateBranchRules(latestText);
+          if (branchMatch && branchMatch.action !== "stop") {
+            const ok = await injectAndSendPrompt(
+              branchMatch.prompt,
+              `手动分支:${branchMatch.ruleName}`
+            );
+            if (ok) {
+              runtime.branchHitCount += 1;
+              if (branchMatch.action === "inject_advance" && config.mode === "queue") {
+                const steps = parseQueueSteps(config.queueText);
+                await chrome.storage.local.set({
+                  queueIndex: Math.min(steps.length, (Number(config.queueIndex) || 0) + 1)
+                });
+              } else if (branchMatch.action === "goto_step" && config.mode === "queue") {
+                const steps = parseQueueSteps(config.queueText);
+                const targetIdx = Math.max(
+                  0,
+                  Math.min(Math.max(0, steps.length - 1), branchMatch.targetStep - 1)
+                );
+                await chrome.storage.local.set({ queueIndex: targetIdx });
+              }
+            }
+            sendResponse({ ok, branched: branchMatch.ruleName });
+            return;
+          }
+
           const plan = resolveNextPrompt();
           if (plan.done) {
             sendResponse({ ok: false, reason: plan.reason });
             return;
           }
-          const ok = await injectAndSendPrompt(plan.prompt);
+          const ok = await injectAndSendPrompt(plan.prompt, plan.stepLabel);
           if (ok && plan.advanceQueueIndex !== null) {
             await chrome.storage.local.set({ queueIndex: plan.advanceQueueIndex });
           }
@@ -1551,9 +2029,12 @@
         runtime.replyCount = 0;
         runtime.reloadCount = 0;
         runtime.localRetryCount = 0;
+        runtime.branchHitCount = 0;
+        runtime.consecutiveBranchHits = 0;
+        runtime.lastMatchedRuleName = "";
         runtime.awaitingReplyForTurn = false;
         runtime.lastModelSignature = "";
-        addLog("info", "已重置轮次与刷新计数器");
+        addLog("info", "已重置轮次、分支命中与刷新计数器");
         renderHud();
         sendResponse({ ok: true });
         return false;
@@ -1574,7 +2055,7 @@
   acquireWebLock();
   acquireScreenWakeLock();
   connectBackgroundPort();
-  addLog("info", "GeminiWatcher 引擎已挂载");
+  addLog("info", "GeminiWatcher v1.1 引擎已挂载 (含条件分支路由)");
   initConfigSync();
   startDomObserver();
   startLifecycleTicker();

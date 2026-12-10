@@ -11,12 +11,48 @@
 const NOTIFICATION_ICON =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAACXBIWXMAAAsTAAALEwEAmpwYAAAAPUlEQVR4nO3BMQEAAADCoPVPbQwfoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+BsYAAAF7hZJ0AAAAAElFTkSuQmCC";
 
+const DEFAULT_BRANCH_RULES = [
+  {
+    id: "rule_error_fix",
+    name: "报错/异常原地修复",
+    enabled: true,
+    matchType: "keywords",
+    pattern: "Traceback (most recent call last), SyntaxError:, TypeError:, ReferenceError:, CompilerError, Build failed, 编译失败, 运行报错, fatal error:",
+    action: "inject_hold",
+    targetStep: 1,
+    template: "检测到上一轮回复中存在报错或异常（命中 `{{matched}}`）：\n> {{snippet}}\n\n请直接定位根因并输出修复后的完整代码与验证步骤，解决前暂不进入下一阶段。"
+  },
+  {
+    id: "rule_anti_lazy",
+    name: "反偷懒省略追责补全",
+    enabled: true,
+    matchType: "regex",
+    pattern: "(\\/\\/\\s*\\.\\.\\.\\s*(其余|剩余|省略|略)|#\\s*\\.\\.\\.\\s*(其余|剩余|省略|略)|\\/\\*\\s*\\.\\.\\.\\s*\\*\\/|其余代码保持不变|此处省略具体实现|TODO:\\s*implement)",
+    action: "inject_hold",
+    targetStep: 1,
+    template: "检测到上一轮输出包含省略占位符（`{{matched}}`）。请不要省略任何逻辑，直接补全完整、可直接编译运行的实现代码。"
+  },
+  {
+    id: "rule_auto_decide",
+    name: "遇到询问方案自动拍板",
+    enabled: false,
+    matchType: "keywords",
+    pattern: "请告诉我你的选择, 你更倾向于哪种方案, 请确认是否继续, 需要我先实现哪一个",
+    action: "inject_hold",
+    targetStep: 1,
+    template: "请直接采用工程架构最稳健、完整度最高的最优方案立刻执行，无需等待人工二次确认。"
+  }
+];
+
 const DEFAULT_CONFIG = {
   enabled: false,
   mode: "loop", // "loop" | "queue"
   loopPrompt: "请继续推进下一步，保持上下文连贯，直接给出完整具体的实现。",
   queueText: "第一步：梳理整体架构与关键边界条件\n---\n第二步：实现核心模块完整代码并自检潜在缺陷\n---\n第三步：补充极端场景容错与验证用例",
   queueIndex: 0,
+  branchingEnabled: true,
+  maxConsecutiveBranchHits: 3,
+  branchRules: DEFAULT_BRANCH_RULES,
   stopKeywords: "[TASK_DONE], [全部完成]",
   silenceMs: 3500,
   maxReplies: 20,
@@ -37,16 +73,13 @@ function isGeminiUrl(url) {
   return typeof url === "string" && url.startsWith("https://gemini.google.com/");
 }
 
-// 锁定标签页不被 Chrome 内存回收器丢弃 (Tab Discarding Protection)
 async function lockTabAntiDiscard(tabId) {
   try {
     const tab = await chrome.tabs.get(tabId);
     if (tab && isGeminiUrl(tab.url) && tab.autoDiscardable !== false) {
       await chrome.tabs.update(tabId, { autoDiscardable: false });
     }
-  } catch (_) {
-    // Tab might be closed
-  }
+  } catch (_) {}
 }
 
 async function scanAndLockAllGeminiTabs() {
@@ -60,7 +93,6 @@ async function scanAndLockAllGeminiTabs() {
   } catch (_) {}
 }
 
-// 真实上游连通性探测（避免断网时触发 reload 导致页面变成 chrome-error://）
 async function probeGeminiConnectivity(timeoutMs = 5000) {
   const start = Date.now();
   const controller = new AbortController();
@@ -111,7 +143,6 @@ async function pushNotification(title, message) {
   } catch (_) {}
 }
 
-// 安全自愈刷新：先写恢复快照 + 探测网络，网络就绪后再刷新
 async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
   if (pendingReloadWaiters.has(tabId)) return { queued: true };
 
@@ -155,6 +186,8 @@ async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
     timestamp: Date.now(),
     reloadCount: nextReloadCount,
     replyCount: snapshotPayload.replyCount ?? session.replyCount ?? 0,
+    branchHitCount: snapshotPayload.branchHitCount ?? session.branchHitCount ?? 0,
+    consecutiveBranchHits: snapshotPayload.consecutiveBranchHits ?? session.consecutiveBranchHits ?? 0,
     lastSentPrompt: snapshotPayload.lastSentPrompt ?? session.lastSentPrompt ?? "",
     preReloadUserCount: snapshotPayload.userCount ?? session.userCount ?? 0,
     preReloadModelCount: snapshotPayload.modelCount ?? session.modelCount ?? 0
@@ -168,7 +201,6 @@ async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
   }
   await chrome.storage.local.set(storagePatch);
 
-  // 检查网络：若断网则后台轮询等待网络恢复后再 reload
   const probe = await probeGeminiConnectivity();
   if (!probe.online) {
     pendingReloadWaiters.add(tabId);
@@ -204,7 +236,6 @@ async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
   return { ok: true, reloadCount: nextReloadCount };
 }
 
-// 巡检完全无心跳响应的假死标签页
 async function inspectFrozenTabs() {
   const cfg = await getConfig();
   if (!cfg.enabled || !cfg.autoReloadOnStall) return;
@@ -216,7 +247,7 @@ async function inspectFrozenTabs() {
     if (!session.monitoringActive) continue;
     const silenceAge = now - (session.lastPingAt || now);
     if (silenceAge > freezeLimitMs && !pendingReloadWaiters.has(tabId)) {
-      session.lastPingAt = now; // 避免重复重入
+      session.lastPingAt = now;
       await executeSafeReload(
         tabId,
         `标签页主线程心跳丢失 (${Math.round(silenceAge / 1000)}s)`,
@@ -226,7 +257,6 @@ async function inspectFrozenTabs() {
   }
 }
 
-// 建立与 Content Script 的双向保活通道
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== "gemini-watcher-keepalive") return;
   const tabId = port.sender && port.sender.tab ? port.sender.tab.id : null;
@@ -274,7 +304,6 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 });
 
-// 消息总线（支持 Content Script 与 Popup/SidePanel 查询和操作）
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     if (!msg || !msg.type) {
@@ -339,7 +368,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       case "GET_ACTIVE_TELEMETRY": {
-        // 供 Popup / SidePanel 获取当前或最近活跃的 Gemini 标签页遥测快照
         const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
         const activeTab = tabs.find((t) => t.active) || tabs[0] || null;
         const telemetry = activeTab && tabSessions.get(activeTab.id)
@@ -381,8 +409,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return true;
 });
 
-// 标签页生命周期监听
-chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+chrome.tabs.onUpdated.addListener((tabId, _changeInfo, tab) => {
   if (tab && isGeminiUrl(tab.url)) {
     lockTabAntiDiscard(tabId);
   }
@@ -394,10 +421,13 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   chrome.storage.local.remove(`gw_recovery_tab_${tabId}`);
 });
 
-// 定时看门狗唤醒
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.storage.local.get(DEFAULT_CONFIG, (existing) => {
-    chrome.storage.local.set({ ...DEFAULT_CONFIG, ...existing });
+  chrome.storage.local.get(null, (existing) => {
+    const merged = { ...DEFAULT_CONFIG, ...existing };
+    if (!Array.isArray(merged.branchRules)) {
+      merged.branchRules = DEFAULT_BRANCH_RULES;
+    }
+    chrome.storage.local.set(merged);
   });
   chrome.alarms.create("gw-watchdog", { periodInMinutes: 0.5 });
   scanAndLockAllGeminiTabs();

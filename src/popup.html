@@ -8,17 +8,17 @@
       color-scheme: dark;
     }
     body {
-      width: 360px;
-      min-width: 320px;
+      width: 376px;
+      min-width: 330px;
       margin: 0;
-      padding: 14px;
+      padding: 13px;
       box-sizing: border-box;
       background: #0f172a;
       color: #e2e8f0;
       font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
       font-size: 12.5px;
     }
-    @media (min-width: 380px) {
+    @media (min-width: 390px) {
       body { width: 100%; }
     }
     .top-bar {
@@ -50,16 +50,17 @@
       border: 1px solid #334155;
       border-radius: 10px;
       padding: 9px 10px;
-      margin-bottom: 12px;
+      margin-bottom: 11px;
     }
     .live-grid {
       display: grid;
       grid-template-columns: 1fr 1fr;
-      gap: 6px;
+      gap: 5px 8px;
       margin-top: 6px;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 11px;
     }
+    .live-item { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .live-item span { color: #94a3b8; }
     .live-preview {
       margin-top: 6px;
@@ -69,8 +70,14 @@
       border-left: 2px solid #38bdf8;
       font-size: 11px;
       color: #cbd5e1;
-      max-height: 44px;
+      max-height: 42px;
       overflow: hidden;
+    }
+    .section-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin: 11px 0 6px;
     }
     .section-title {
       font-size: 11px;
@@ -78,8 +85,19 @@
       text-transform: uppercase;
       letter-spacing: 0.5px;
       color: #94a3b8;
-      margin: 10px 0 6px;
+      margin: 0;
     }
+    .link-btn {
+      background: none;
+      border: none;
+      padding: 0;
+      flex: 0 0 auto;
+      color: #60a5fa;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .link-btn:hover { background: none; color: #93c5fd; text-decoration: underline; }
     .switch-row {
       display: flex;
       align-items: center;
@@ -94,10 +112,11 @@
     .field label {
       display: flex;
       justify-content: space-between;
+      align-items: center;
       font-weight: 600;
       margin-bottom: 4px;
       color: #cbd5e1;
-      font-size: 12px;
+      font-size: 11.5px;
     }
     select, textarea, input[type="text"], input[type="number"] {
       width: 100%;
@@ -112,6 +131,95 @@
     }
     textarea { resize: vertical; line-height: 1.4; }
     .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+
+    /* 条件分支规则卡片 */
+    .rules-box {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      margin-bottom: 8px;
+    }
+    .rule-card {
+      background: #172033;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 8px;
+    }
+    .rule-card.disabled {
+      opacity: 0.58;
+    }
+    .rule-top {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 6px;
+    }
+    .rule-top input[type="text"] {
+      flex: 1;
+      padding: 4px 7px;
+      font-weight: 600;
+      font-size: 11.5px;
+      background: #0f172a;
+    }
+    .mini-btn {
+      flex: 0 0 auto;
+      padding: 3px 7px;
+      font-size: 11px;
+      border-radius: 5px;
+      background: #1e293b;
+      border: 1px solid #334155;
+      color: #cbd5e1;
+      cursor: pointer;
+    }
+    .mini-btn:hover { background: #334155; }
+    .mini-btn.danger { color: #fca5a5; border-color: rgba(248, 113, 113, 0.35); }
+    .mini-btn.danger:hover { background: rgba(239, 68, 68, 0.2); }
+    .rule-row {
+      display: grid;
+      grid-template-columns: 112px 1fr;
+      gap: 6px;
+      margin-bottom: 6px;
+    }
+    .rule-action-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+      margin-bottom: 6px;
+    }
+    .rule-action-row select { flex: 1; padding: 4px 6px; font-size: 11.5px; background: #0f172a; }
+    .rule-action-row input[type="number"] {
+      width: 66px;
+      flex: 0 0 66px;
+      padding: 4px 6px;
+      font-size: 11.5px;
+      background: #0f172a;
+    }
+    .rule-card textarea, .rule-card select, .rule-card input[type="text"] {
+      background: #0f172a;
+      font-size: 11.5px;
+      padding: 5px 7px;
+    }
+    .tester-box {
+      background: #172033;
+      border: 1px dashed #334155;
+      border-radius: 8px;
+      padding: 8px;
+      margin-bottom: 10px;
+    }
+    .tester-out {
+      margin-top: 6px;
+      font-size: 11px;
+      line-height: 1.4;
+      color: #cbd5e1;
+      background: #0f172a;
+      padding: 6px 8px;
+      border-radius: 6px;
+      white-space: pre-wrap;
+      max-height: 110px;
+      overflow-y: auto;
+      display: none;
+    }
+
     .btn-row { display: flex; gap: 6px; margin-top: 10px; }
     button {
       flex: 1;
@@ -127,7 +235,7 @@
     button:hover { background: #334155; }
     button.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
     button.primary:hover { background: #1d4ed8; }
-    .hint { font-size: 11px; color: #64748b; margin-top: 3px; }
+    .hint { font-size: 10.5px; color: #64748b; margin-top: 3px; line-height: 1.35; }
     #toast {
       margin-top: 8px;
       text-align: center;
@@ -143,7 +251,7 @@
       <span>GeminiWatcher</span>
       <span id="livePhase" class="pill">未连接</span>
     </div>
-    <button id="openSidePanelBtn" style="flex:0 0 auto;padding:4px 8px;font-size:11px;">侧边栏常驻</button>
+    <button id="openSidePanelBtn" class="mini-btn">侧边栏常驻</button>
   </div>
 
   <div class="live-card">
@@ -154,7 +262,7 @@
       <div class="live-item"><span>上下文: </span><strong id="liveCtx">--</strong></div>
       <div class="live-item"><span>上游: </span><strong id="liveUp">--</strong></div>
       <div class="live-item"><span>进度: </span><strong id="liveProg">--</strong></div>
-      <div class="live-item"><span>自愈刷新: </span><strong id="liveReload">0</strong></div>
+      <div class="live-item"><span>分支命中: </span><strong id="liveBranch">0 次</strong></div>
     </div>
     <div id="livePreview" class="live-preview">等待上游回复遥测...</div>
   </div>
@@ -164,9 +272,11 @@
     <input type="checkbox" id="enabled" />
   </div>
 
-  <div class="section-title">推进策略</div>
+  <div class="section-hdr">
+    <span class="section-title">主线推进策略</span>
+  </div>
   <div class="field">
-    <label for="mode">推进模式</label>
+    <label for="mode">主线模式</label>
     <select id="mode">
       <option value="loop">固定指令循环督促 (Loop)</option>
       <option value="queue">多步任务队列逐条推进 (Step Queue)</option>
@@ -174,32 +284,71 @@
   </div>
 
   <div class="field" id="loopField">
-    <label for="loopPrompt">循环应答话术</label>
-    <textarea id="loopPrompt" rows="3"></textarea>
+    <label for="loopPrompt">默认循环应答话术 (未命中分支时发送)</label>
+    <textarea id="loopPrompt" rows="2"></textarea>
   </div>
 
   <div class="field" id="queueField" style="display:none;">
     <label for="queueText">
       <span>多步任务队列 (用 --- 或换行分隔)</span>
-      <a href="#" id="resetQueueIdx" style="color:#60a5fa;text-decoration:none;font-size:11px;">重置到第1步</a>
+      <button type="button" id="resetQueueIdx" class="link-btn">重置到第1步</button>
     </label>
-    <textarea id="queueText" rows="5"></textarea>
-    <div class="hint">当前队列游标索引：<span id="queueIdxLabel">0</span></div>
+    <textarea id="queueText" rows="4"></textarea>
+    <div class="hint">当前队列游标索引：<strong id="queueIdxLabel" style="color:#93c5fd;">0</strong>（命中「原地修正」分支时不会消耗步骤游标）</div>
+  </div>
+
+  <!-- 条件分支动态路由引擎 -->
+  <div class="section-hdr">
+    <span class="section-title">条件分支路由 (按回复动态切换话术)</span>
+    <div style="display:flex;gap:8px;">
+      <button type="button" id="addRuleBtn" class="link-btn">+ 新增规则</button>
+      <button type="button" id="resetRulesBtn" class="link-btn" style="color:#94a3b8;">恢复预设</button>
+    </div>
+  </div>
+
+  <div class="switch-row">
+    <label for="branchingEnabled">启用基于上游回复的条件分支路由</label>
+    <input type="checkbox" id="branchingEnabled" />
   </div>
 
   <div class="field">
-    <label for="stopKeywords">完成终止标志词 (命中即自动停机)</label>
+    <label for="maxConsecutiveBranchHits">
+      <span>单步连续原地修正上限 (防死循环)</span>
+      <span style="color:#64748b;font-weight:400;">超限自动暂停告警</span>
+    </label>
+    <input type="number" id="maxConsecutiveBranchHits" min="1" max="15" />
+  </div>
+
+  <div class="hint" style="margin-bottom:6px;">
+    自上而下匹配首条命中规则。模板可用变量：<code>{{matched}}</code> 命中词、<code>{{snippet}}</code> 上下文片段、<code>{{step}}</code> 当前步号、<code>{{turn}}</code> 轮次。
+  </div>
+
+  <div id="rulesContainer" class="rules-box"></div>
+
+  <div class="tester-box">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
+      <span style="font-size:11px;font-weight:600;color:#93c5fd;">分支规则实时演练沙盒</span>
+      <button type="button" id="runTestBtn" class="mini-btn">测试匹配结果</button>
+    </div>
+    <textarea id="testSampleInput" rows="2" placeholder="粘贴一段模拟的 Gemini 回复（如包含 TypeError: xxx 或 // ...其余省略），点击测试预览实际触发的话术..."></textarea>
+    <div id="testResultBox" class="tester-out"></div>
+  </div>
+
+  <div class="field">
+    <label for="stopKeywords">全局完成终止标志词 (最高优先级，命中即停机)</label>
     <input type="text" id="stopKeywords" placeholder="例如: [TASK_DONE], 全部完成" />
   </div>
 
-  <div class="section-title">防休眠与自愈参数</div>
+  <div class="section-hdr">
+    <span class="section-title">防休眠与自愈参数</span>
+  </div>
   <div class="row2">
     <div class="field">
       <label for="silenceMs">流静默确认 (ms)</label>
       <input type="number" id="silenceMs" min="1500" step="500" />
     </div>
     <div class="field">
-      <label for="maxReplies">最大推进轮数</label>
+      <label for="maxReplies">最大推进总轮数</label>
       <input type="number" id="maxReplies" min="1" max="500" />
     </div>
     <div class="field">
@@ -226,7 +375,7 @@
   </div>
 
   <div class="btn-row">
-    <button id="saveBtn" class="primary">保存配置</button>
+    <button id="saveBtn" class="primary">保存全部配置</button>
     <button id="stepNowBtn">立即推进一次</button>
     <button id="exportBtn">导出日志</button>
   </div>
