@@ -1,69 +1,19 @@
-const DEFAULT_BRANCH_RULES = [
-  {
-    id: "rule_error_fix",
-    name: "报错/异常原地修复",
-    enabled: true,
-    matchType: "keywords",
-    pattern:
-      "Traceback (most recent call last), SyntaxError:, TypeError:, ReferenceError:, CompilerError, Build failed, 编译失败, 运行报错, fatal error:",
-    action: "inject_hold",
-    targetStep: 1,
-    template:
-      "检测到上一轮回复中存在报错或异常（命中 `{{matched}}`）：\n> {{snippet}}\n\n请直接定位根因并输出修复后的完整代码与验证步骤，解决前暂不进入下一阶段。"
-  },
-  {
-    id: "rule_anti_lazy",
-    name: "反偷懒省略追责补全",
-    enabled: true,
-    matchType: "regex",
-    pattern:
-      "(\\/\\/\\s*\\.\\.\\.\\s*(其余|剩余|省略|略)|#\\s*\\.\\.\\.\\s*(其余|剩余|省略|略)|\\/\\*\\s*\\.\\.\\.\\s*\\*\\/|其余代码保持不变|此处省略具体实现|TODO:\\s*implement)",
-    action: "inject_hold",
-    targetStep: 1,
-    template:
-      "检测到上一轮输出包含省略占位符（`{{matched}}`）。请不要省略任何逻辑，直接补全完整、可直接编译运行的实现代码。"
-  },
-  {
-    id: "rule_auto_decide",
-    name: "遇到询问方案自动拍板",
-    enabled: false,
-    matchType: "keywords",
-    pattern:
-      "请告诉我你的选择, 你更倾向于哪种方案, 请确认是否继续, 需要我先实现哪一个",
-    action: "inject_hold",
-    targetStep: 1,
-    template:
-      "请直接采用工程架构最稳健、完整度最高的最优方案立刻执行，无需等待人工二次确认。"
-  }
-];
-
-const DEFAULT_CONFIG = {
-  enabled: false,
-  mode: "loop",
-  loopPrompt: "请继续推进下一步，保持上下文连贯，直接给出完整具体的实现。",
-  queueText:
-    "第一步：梳理整体架构与关键边界条件\n---\n第二步：实现核心模块完整代码并自检潜在缺陷\n---\n第三步：补充极端场景容错与验证用例",
-  queueIndex: 0,
-  branchingEnabled: true,
-  maxConsecutiveBranchHits: 3,
-  branchRules: DEFAULT_BRANCH_RULES,
-  stopKeywords: "[TASK_DONE], [全部完成]",
-  silenceMs: 3500,
-  maxReplies: 20,
-  stalledSec: 75,
-  hardFreezeSec: 45,
-  retryBeforeReload: 1,
-  maxReloads: 5,
-  audioKeepAlive: true,
-  autoReloadOnStall: true,
-  notifyOnEvents: true
-};
+const {
+  BUILTIN_PRESETS,
+  DEFAULT_CONFIG,
+  GENERAL_BRANCH_RULES,
+  parseCommaTerms,
+  evaluateScopedBranchRules,
+  buildScopedTextsFromRawMarkdown
+} = globalThis.GW_SHARED;
 
 let activeWindowId = null;
+let activeTabId = null;
+let activeConvId = "";
 let currentRules = [];
 
-function cloneRules(rules) {
-  return JSON.parse(JSON.stringify(Array.isArray(rules) ? rules : DEFAULT_BRANCH_RULES));
+function cloneObj(obj) {
+  return JSON.parse(JSON.stringify(obj));
 }
 
 function showToast(msg, color = "#4ade80") {
@@ -72,16 +22,40 @@ function showToast(msg, color = "#4ade80") {
   el.textContent = msg;
   setTimeout(() => {
     if (el.textContent === msg) el.textContent = "";
-  }, 2400);
+  }, 2500);
 }
 
-function syncModeVisibility() {
+function syncSectionVisibility() {
   const mode = document.getElementById("mode").value;
-  document.getElementById("loopField").style.display = mode === "loop" ? "block" : "none";
-  document.getElementById("queueField").style.display = mode === "queue" ? "block" : "none";
+  document.getElementById("loopField").style.display =
+    mode === "loop" ? "block" : "none";
+  document.getElementById("queueField").style.display =
+    mode === "queue" ? "block" : "none";
+  document.getElementById("anchorFields").style.display = document.getElementById(
+    "periodicAnchorEnabled"
+  ).checked
+    ? "block"
+    : "none";
+  document.getElementById("handoffFields").style.display = document.getElementById(
+    "tokenHandoffEnabled"
+  ).checked
+    ? "block"
+    : "none";
 }
 
-// ==================== 条件分支规则列表 DOM 渲染 ====================
+function populatePresetDropdown(selectedId) {
+  const sel = document.getElementById("presetSelect");
+  while (sel.firstChild) sel.removeChild(sel.firstChild);
+  for (const preset of Object.values(BUILTIN_PRESETS)) {
+    const opt = document.createElement("option");
+    opt.value = preset.id;
+    opt.textContent = preset.name;
+    if (preset.id === selectedId) opt.selected = true;
+    sel.appendChild(opt);
+  }
+}
+
+// ==================== 分作用域 + 负向豁免词 分支规则卡片编辑器 ====================
 function renderRulesEditor() {
   const container = document.getElementById("rulesContainer");
   while (container.firstChild) container.removeChild(container.firstChild);
@@ -98,14 +72,13 @@ function renderRulesEditor() {
     const card = document.createElement("div");
     card.className = rule.enabled ? "rule-card" : "rule-card disabled";
 
-    // 顶部栏：开关 + 规则名 + 上移/删除
+    // 1. 顶部：启用开关 + 规则名称 + 优先级上移 + 删除
     const top = document.createElement("div");
     top.className = "rule-top";
 
     const chk = document.createElement("input");
     chk.type = "checkbox";
     chk.checked = Boolean(rule.enabled);
-    chk.title = "启用/禁用此分支规则";
     chk.addEventListener("change", () => {
       rule.enabled = chk.checked;
       card.className = rule.enabled ? "rule-card" : "rule-card disabled";
@@ -114,7 +87,7 @@ function renderRulesEditor() {
     const nameInput = document.createElement("input");
     nameInput.type = "text";
     nameInput.value = rule.name || "";
-    nameInput.placeholder = "规则名称 (如: 编译报错修复)";
+    nameInput.placeholder = "规则名称";
     nameInput.addEventListener("input", () => {
       rule.name = nameInput.value;
     });
@@ -136,7 +109,7 @@ function renderRulesEditor() {
     const delBtn = document.createElement("button");
     delBtn.type = "button";
     delBtn.className = "mini-btn danger";
-    delBtn.textContent = "删除";
+    delBtn.textContent = "删";
     delBtn.addEventListener("click", () => {
       currentRules.splice(idx, 1);
       renderRulesEditor();
@@ -144,15 +117,15 @@ function renderRulesEditor() {
 
     top.append(chk, nameInput, upBtn, delBtn);
 
-    // 第二行：匹配方式 + 匹配词/正则
-    const matchRow = document.createElement("div");
-    matchRow.className = "rule-row";
+    // 2. 匹配类型 + 扫描作用域 (matchScope)
+    const metaRow = document.createElement("div");
+    metaRow.className = "rule-row2";
 
     const typeSel = document.createElement("select");
     [
-      { val: "keywords", label: "任一关键词" },
-      { val: "all_keywords", label: "同时含关键词" },
-      { val: "regex", label: "正则表达式" }
+      { val: "keywords", label: "匹配: 任一关键词" },
+      { val: "all_keywords", label: "匹配: 同时含关键词" },
+      { val: "regex", label: "匹配: 正则表达式" }
     ].forEach((opt) => {
       const o = document.createElement("option");
       o.value = opt.val;
@@ -161,37 +134,68 @@ function renderRulesEditor() {
       typeSel.appendChild(o);
     });
 
+    const scopeSel = document.createElement("select");
+    [
+      { val: "full", label: "作用域: 全文 (含代码)" },
+      { val: "strip_code", label: "作用域: 仅正文 (剥离代码块)" },
+      { val: "code_only", label: "作用域: 仅代码块 (pre/code)" },
+      { val: "tail_only", label: "作用域: 末尾结论区 (450字)" }
+    ].forEach((opt) => {
+      const o = document.createElement("option");
+      o.value = opt.val;
+      o.textContent = opt.label;
+      if ((rule.matchScope || "full") === opt.val) o.selected = true;
+      scopeSel.appendChild(o);
+    });
+
+    scopeSel.addEventListener("change", () => {
+      rule.matchScope = scopeSel.value;
+    });
+
+    metaRow.append(typeSel, scopeSel);
+
+    // 3. 正向匹配特征词 & 负向豁免排除词
     const patternInput = document.createElement("input");
     patternInput.type = "text";
+    patternInput.className = "rule-sub-input";
     patternInput.value = rule.pattern || "";
     patternInput.placeholder =
       rule.matchType === "regex"
-        ? "正则，如: (TypeError|编译失败)"
-        : "多个关键词用逗号分隔";
+        ? "正向匹配正则，如: default\\s*:\\s*break;"
+        : "正向匹配关键词 (逗号分隔)";
 
     typeSel.addEventListener("change", () => {
       rule.matchType = typeSel.value;
       patternInput.placeholder =
         rule.matchType === "regex"
-          ? "正则，如: (TypeError|编译失败)"
-          : "多个关键词用逗号分隔";
+          ? "正向匹配正则，如: default\\s*:\\s*break;"
+          : "正向匹配关键词 (逗号分隔)";
     });
     patternInput.addEventListener("input", () => {
       rule.pattern = patternInput.value;
     });
 
-    matchRow.append(typeSel, patternInput);
+    const excludeInput = document.createElement("input");
+    excludeInput.type = "text";
+    excludeInput.className = "rule-sub-input";
+    excludeInput.value = rule.excludePattern || "";
+    excludeInput.placeholder =
+      "负向豁免词 (可选，如: Build succeeded, 0 Error(s), 编译通过)";
+    excludeInput.addEventListener("input", () => {
+      rule.excludePattern = excludeInput.value;
+    });
 
-    // 第三行：命中动作 + 跳转目标步号
+    // 4. 路由动作 (含 pause_checkpoint 人工核验挂起)
     const actionRow = document.createElement("div");
     actionRow.className = "rule-action-row";
 
     const actionSel = document.createElement("select");
     [
-      { val: "inject_hold", label: "动作: 发送此模板并保持当前步骤游标 (原地修正)" },
-      { val: "inject_advance", label: "动作: 发送此模板并推进到下一步 (+1)" },
-      { val: "goto_step", label: "动作: 发送此模板并跳转至指定队列步号" },
-      { val: "stop", label: "动作: 立即停机并发送完成通知" }
+      { val: "inject_hold", label: "动作: 原地追问修正 (保持队列步号不变)" },
+      { val: "pause_checkpoint", label: "动作: 挂起等待人工肉眼核验 (WAIT_REVIEW)" },
+      { val: "inject_advance", label: "动作: 发送此模板并推进下一步 (+1)" },
+      { val: "goto_step", label: "动作: 发送此模板并跳转至指定步号" },
+      { val: "stop", label: "动作: 立即熔断停机并发送通知" }
     ].forEach((opt) => {
       const o = document.createElement("option");
       o.value = opt.val;
@@ -205,205 +209,306 @@ function renderRulesEditor() {
     stepInput.min = "1";
     stepInput.max = "200";
     stepInput.value = String(rule.targetStep || 1);
-    stepInput.title = "目标队列步号 (从 1 开始)";
+    stepInput.title = "跳转目标步号 (1-based)";
     stepInput.style.display = rule.action === "goto_step" ? "block" : "none";
 
+    const needsTemplate =
+      rule.action !== "stop" && rule.action !== "pause_checkpoint";
     const tplInput = document.createElement("textarea");
     tplInput.rows = 2;
     tplInput.value = rule.template || "";
-    tplInput.placeholder = "追问话术模板，支持 {{matched}}、{{snippet}}、{{step}}";
-    tplInput.style.display = rule.action === "stop" ? "none" : "block";
+    tplInput.placeholder =
+      "追问话术模板，支持 {{matched}}、{{snippet}}、{{step}}、{{turn}}";
+    tplInput.style.display = needsTemplate ? "block" : "none";
 
     actionSel.addEventListener("change", () => {
       rule.action = actionSel.value;
       stepInput.style.display = rule.action === "goto_step" ? "block" : "none";
-      tplInput.style.display = rule.action === "stop" ? "none" : "block";
+      tplInput.style.display =
+        rule.action !== "stop" && rule.action !== "pause_checkpoint"
+          ? "block"
+          : "none";
     });
 
     stepInput.addEventListener("input", () => {
       rule.targetStep = Math.max(1, Number(stepInput.value) || 1);
     });
-
     tplInput.addEventListener("input", () => {
       rule.template = tplInput.value;
     });
 
     actionRow.append(actionSel, stepInput);
-    card.append(top, matchRow, actionRow, tplInput);
+    card.append(top, metaRow, patternInput, excludeInput, actionRow, tplInput);
     container.appendChild(card);
   });
 }
 
-// ==================== 沙盒规则演练测试器 ====================
-function testRulesAgainstSample(sampleText) {
+// ==================== 作用域与豁免词沙盒测试器 ====================
+function runSandboxTest() {
   const out = document.getElementById("testResultBox");
   out.style.display = "block";
-  const text = (sampleText || "").trim();
-  if (!text) {
+  const raw = (document.getElementById("testSampleInput").value || "").trim();
+  if (!raw) {
     out.style.color = "#fbbf24";
-    out.textContent = "请先输入一段用于测试的模拟回复文本。";
+    out.textContent = "请先粘贴一段模拟的 Gemini 回复文本（支持包含 ``` 代码块）。";
     return;
   }
 
-  const stopTerms = (document.getElementById("stopKeywords").value || "")
-    .split(/[,，\n]/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const stopTerms = parseCommaTerms(
+    document.getElementById("stopKeywords").value
+  );
   for (const kw of stopTerms) {
-    if (text.includes(kw)) {
+    if (raw.includes(kw)) {
       out.style.color = "#4ade80";
-      out.textContent = `✅ 命中全局终止词 [${kw}] -> 将直接优雅停机。`;
+      out.textContent = `✅ 命中全局完成标志词 [${kw}] -> 直接优雅停机。`;
       return;
     }
+  }
+
+  const scoped = buildScopedTextsFromRawMarkdown(raw);
+  const curStep =
+    (Number(document.getElementById("queueIdxLabel").textContent) || 0) + 1;
+  const evalRes = evaluateScopedBranchRules(scoped, currentRules, curStep, 1);
+
+  const notes = [];
+  if (evalRes.exempted.length) {
+    for (const ex of evalRes.exempted) {
+      notes.push(`🛡️ 规则 [${ex.ruleName}] 因命中豁免词 "${ex.exemptedBy}" 被安全跳过`);
+    }
+  }
+  if (evalRes.regexErrors.length) {
+    out.style.color = "#f87171";
+    out.textContent = `❌ 正则语法错误 (${evalRes.regexErrors[0].ruleName}): ${evalRes.regexErrors[0].error}`;
+    return;
   }
 
   if (!document.getElementById("branchingEnabled").checked) {
     out.style.color = "#94a3b8";
-    out.textContent = "ℹ️ 条件分支路由开关当前处于关闭状态，将走默认主线指令。";
+    out.textContent = "ℹ️ 条件分支路由开关处于关闭状态，将发送主线队列/循环指令。";
     return;
   }
 
-  const lower = text.toLowerCase();
-  const curStep = (Number(document.getElementById("queueIdxLabel").textContent) || 0) + 1;
-
-  for (const rule of currentRules) {
-    if (!rule.enabled || !rule.pattern || !rule.pattern.trim()) continue;
-    let hit = null;
-
-    if (rule.matchType === "keywords") {
-      const terms = rule.pattern.split(/[,，\n]/).map((s) => s.trim()).filter(Boolean);
-      for (const t of terms) {
-        const idx = lower.indexOf(t.toLowerCase());
-        if (idx !== -1) {
-          hit = {
-            matched: text.slice(idx, idx + t.length),
-            snippet: text.slice(Math.max(0, idx - 40), Math.min(text.length, idx + t.length + 60)).replace(/\s+/g, " ")
-          };
-          break;
-        }
-      }
-    } else if (rule.matchType === "all_keywords") {
-      const terms = rule.pattern.split(/[,，\n]/).map((s) => s.trim()).filter(Boolean);
-      if (terms.length && terms.every((t) => lower.includes(t.toLowerCase()))) {
-        const firstIdx = lower.indexOf(terms[0].toLowerCase());
-        hit = {
-          matched: terms.join(" + "),
-          snippet: text.slice(Math.max(0, firstIdx - 40), Math.min(text.length, firstIdx + 80)).replace(/\s+/g, " ")
-        };
-      }
-    } else if (rule.matchType === "regex") {
-      try {
-        const raw = rule.pattern.trim();
-        const sm = raw.match(/^\/([\s\S]+)\/([gimsuy]*)$/);
-        const rx = sm
-          ? new RegExp(sm[1], sm[2].replace(/g/g, "") || "i")
-          : new RegExp(raw, "i");
-        const m = rx.exec(text);
-        if (m && m[0]) {
-          hit = {
-            matched: m[0],
-            snippet: text.slice(Math.max(0, m.index - 40), Math.min(text.length, m.index + m[0].length + 60)).replace(/\s+/g, " ")
-          };
-        }
-      } catch (e) {
-        out.style.color = "#f87171";
-        out.textContent = `❌ 规则 [${rule.name}] 正则语法错误: ${e.message}`;
-        return;
-      }
+  if (evalRes.match) {
+    const bm = evalRes.match;
+    out.style.color = "#38bdf8";
+    const headerLines = [
+      ...notes,
+      `🎯 命中规则: [${bm.ruleName}] (作用域: ${bm.matchScope} | 命中: "${bm.matched}")`
+    ];
+    if (bm.action === "stop") {
+      headerLines.push("🛑 动作: 立即熔断停机");
+    } else if (bm.action === "pause_checkpoint") {
+      headerLines.push("🔍 动作: 挂起进入人工核验检查点 (WAIT_REVIEW)");
+    } else {
+      const actMap = {
+        inject_hold: "原地修正 (保持步骤游标不变)",
+        inject_advance: "发送分支模板并推进下一步 (+1)",
+        goto_step: `发送分支模板并跳转至第 ${bm.targetStep} 步`
+      };
+      headerLines.push(`⚡ 动作: ${actMap[bm.action] || bm.action}`);
+      headerLines.push(`--- 实际注入文本 ---\n${bm.prompt}`);
     }
-
-    if (hit) {
-      out.style.color = "#38bdf8";
-      if (rule.action === "stop") {
-        out.textContent = `🎯 命中规则 [${rule.name}] (特征: "${hit.matched}")\n动作: 立即停机`;
-        return;
-      }
-      const rendered = (rule.template || "").replace(
-        /\{\{\s*(matched|snippet|step|turn|rule)\s*\}\}/g,
-        (_f, k) =>
-          ({
-            matched: hit.matched,
-            snippet: hit.snippet,
-            step: curStep,
-            turn: 1,
-            rule: rule.name || ""
-          }[k] ?? "")
-      );
-      const actDesc =
-        rule.action === "inject_hold"
-          ? "原地修正 (保持步骤游标不变)"
-          : rule.action === "inject_advance"
-          ? "发送分支话术并推进下一步 (+1)"
-          : `发送分支话术并跳转至第 ${rule.targetStep || 1} 步`;
-      out.textContent = `🎯 命中规则 [${rule.name}]\n动作: ${actDesc}\n--- 实际将注入的话术 ---\n${rendered}`;
-      return;
-    }
+    out.textContent = headerLines.join("\n");
+    return;
   }
 
   out.style.color = "#a3e635";
-  out.textContent = "➡️ 未命中任何分支拦截规则，将正常推进下一条主线队列/循环指令。";
+  out.textContent = [
+    ...notes,
+    "➡️ 未命中任何拦截规则，将正常推进下一条主线队列/循环指令。"
+  ].join("\n");
+}
+
+function applyPresetObjectToForm(preset) {
+  document.getElementById("mode").value = preset.mode || "queue";
+  document.getElementById("loopPrompt").value = preset.loopPrompt || "";
+  document.getElementById("queueText").value = preset.queueText || "";
+  document.getElementById("branchingEnabled").checked =
+    preset.branchingEnabled !== false;
+  document.getElementById("maxConsecutiveBranchHits").value =
+    preset.maxConsecutiveBranchHits || 3;
+  document.getElementById("pauseOnImageArtifact").checked = Boolean(
+    preset.pauseOnImageArtifact
+  );
+  document.getElementById("periodicAnchorEnabled").checked = Boolean(
+    preset.periodicAnchorEnabled
+  );
+  document.getElementById("periodicAnchorInterval").value =
+    preset.periodicAnchorInterval || 3;
+  document.getElementById("periodicAnchorText").value =
+    preset.periodicAnchorText || "";
+  document.getElementById("tokenHandoffEnabled").checked = Boolean(
+    preset.tokenHandoffEnabled
+  );
+  document.getElementById("tokenHandoffLimit").value =
+    preset.tokenHandoffLimit || 110000;
+  document.getElementById("tokenHandoffPrompt").value =
+    preset.tokenHandoffPrompt || "";
+  document.getElementById("stopKeywords").value = preset.stopKeywords || "";
+  if (preset.stalledSec) {
+    document.getElementById("stalledSec").value = preset.stalledSec;
+  }
+  if (preset.toolStalledSec) {
+    document.getElementById("toolStalledSec").value = preset.toolStalledSec;
+  }
+
+  currentRules = cloneObj(preset.branchRules || GENERAL_BRANCH_RULES);
+  renderRulesEditor();
+  syncSectionVisibility();
 }
 
 function loadForm() {
   chrome.storage.local.get(DEFAULT_CONFIG, (cfg) => {
+    populatePresetDropdown(cfg.activePresetId || "default_general");
     document.getElementById("enabled").checked = Boolean(cfg.enabled);
+    document.getElementById("lockToSession").checked =
+      cfg.lockToSession !== false;
     document.getElementById("mode").value = cfg.mode || "loop";
     document.getElementById("loopPrompt").value = cfg.loopPrompt || "";
     document.getElementById("queueText").value = cfg.queueText || "";
-    document.getElementById("queueIdxLabel").textContent = String(cfg.queueIndex || 0);
-    document.getElementById("branchingEnabled").checked = cfg.branchingEnabled !== false;
+    document.getElementById("queueIdxLabel").textContent = String(
+      cfg.queueIndex || 0
+    );
+    document.getElementById("branchingEnabled").checked =
+      cfg.branchingEnabled !== false;
+    document.getElementById("pauseOnImageArtifact").checked = Boolean(
+      cfg.pauseOnImageArtifact
+    );
     document.getElementById("maxConsecutiveBranchHits").value =
       cfg.maxConsecutiveBranchHits || 3;
-    currentRules = cloneRules(
-      Array.isArray(cfg.branchRules) ? cfg.branchRules : DEFAULT_BRANCH_RULES
+
+    currentRules = cloneObj(
+      Array.isArray(cfg.branchRules) ? cfg.branchRules : GENERAL_BRANCH_RULES
     );
     renderRulesEditor();
 
+    document.getElementById("periodicAnchorEnabled").checked = Boolean(
+      cfg.periodicAnchorEnabled
+    );
+    document.getElementById("periodicAnchorInterval").value =
+      cfg.periodicAnchorInterval || 3;
+    document.getElementById("periodicAnchorText").value =
+      cfg.periodicAnchorText || "";
+
+    document.getElementById("tokenHandoffEnabled").checked = Boolean(
+      cfg.tokenHandoffEnabled
+    );
+    document.getElementById("tokenHandoffLimit").value =
+      cfg.tokenHandoffLimit || 110000;
+    document.getElementById("tokenHandoffPrompt").value =
+      cfg.tokenHandoffPrompt || "";
+
     document.getElementById("stopKeywords").value = cfg.stopKeywords || "";
     document.getElementById("silenceMs").value = cfg.silenceMs || 3500;
-    document.getElementById("maxReplies").value = cfg.maxReplies || 20;
+    document.getElementById("maxReplies").value = cfg.maxReplies || 25;
     document.getElementById("stalledSec").value = cfg.stalledSec || 75;
-    document.getElementById("maxReloads").value = cfg.maxReloads || 5;
-    document.getElementById("audioKeepAlive").checked = cfg.audioKeepAlive !== false;
-    document.getElementById("autoReloadOnStall").checked = cfg.autoReloadOnStall !== false;
-    document.getElementById("notifyOnEvents").checked = cfg.notifyOnEvents !== false;
-    syncModeVisibility();
+    document.getElementById("toolStalledSec").value = cfg.toolStalledSec || 360;
+    document.getElementById("autoApproveTools").checked = Boolean(
+      cfg.autoApproveTools
+    );
+    document.getElementById("audioKeepAlive").checked =
+      cfg.audioKeepAlive !== false;
+    document.getElementById("autoReloadOnStall").checked =
+      cfg.autoReloadOnStall !== false;
+    document.getElementById("notifyOnEvents").checked =
+      cfg.notifyOnEvents !== false;
+    syncSectionVisibility();
   });
 }
 
-function saveForm() {
-  const patch = {
+function buildFormPatch() {
+  return {
     enabled: document.getElementById("enabled").checked,
+    lockToSession: document.getElementById("lockToSession").checked,
+    activePresetId: document.getElementById("presetSelect").value,
     mode: document.getElementById("mode").value,
     loopPrompt:
-      document.getElementById("loopPrompt").value.trim() || DEFAULT_CONFIG.loopPrompt,
+      document.getElementById("loopPrompt").value.trim() ||
+      DEFAULT_CONFIG.loopPrompt,
     queueText: document.getElementById("queueText").value,
     branchingEnabled: document.getElementById("branchingEnabled").checked,
+    pauseOnImageArtifact: document.getElementById("pauseOnImageArtifact")
+      .checked,
     maxConsecutiveBranchHits: Math.max(
       1,
       Number(document.getElementById("maxConsecutiveBranchHits").value) || 3
     ),
-    branchRules: cloneRules(currentRules),
+    branchRules: cloneObj(currentRules),
+    periodicAnchorEnabled: document.getElementById("periodicAnchorEnabled")
+      .checked,
+    periodicAnchorInterval: Math.max(
+      1,
+      Number(document.getElementById("periodicAnchorInterval").value) || 3
+    ),
+    periodicAnchorText: document.getElementById("periodicAnchorText").value,
+    tokenHandoffEnabled: document.getElementById("tokenHandoffEnabled").checked,
+    tokenHandoffLimit: Math.max(
+      20000,
+      Number(document.getElementById("tokenHandoffLimit").value) || 110000
+    ),
+    tokenHandoffPrompt: document.getElementById("tokenHandoffPrompt").value,
     stopKeywords: document.getElementById("stopKeywords").value.trim(),
-    silenceMs: Math.max(1500, Number(document.getElementById("silenceMs").value) || 3500),
-    maxReplies: Math.max(1, Number(document.getElementById("maxReplies").value) || 20),
-    stalledSec: Math.max(20, Number(document.getElementById("stalledSec").value) || 75),
-    maxReloads: Math.max(1, Number(document.getElementById("maxReloads").value) || 5),
+    silenceMs: Math.max(
+      1500,
+      Number(document.getElementById("silenceMs").value) || 3500
+    ),
+    maxReplies: Math.max(
+      1,
+      Number(document.getElementById("maxReplies").value) || 25
+    ),
+    stalledSec: Math.max(
+      20,
+      Number(document.getElementById("stalledSec").value) || 75
+    ),
+    toolStalledSec: Math.max(
+      60,
+      Number(document.getElementById("toolStalledSec").value) || 360
+    ),
+    autoApproveTools: document.getElementById("autoApproveTools").checked,
     audioKeepAlive: document.getElementById("audioKeepAlive").checked,
     autoReloadOnStall: document.getElementById("autoReloadOnStall").checked,
     notifyOnEvents: document.getElementById("notifyOnEvents").checked
   };
+}
 
-  chrome.storage.local.set(patch, () => {
-    showToast("配置与分支路由规则已保存并实时生效");
+function saveForm() {
+  const patch = buildFormPatch();
+  // 若开启了推进且开启了单会话锁定，但当前尚未绑定任何标签页，自动锁定到当前检测到的活跃 Gemini 标签页
+  chrome.storage.local.get(["boundTabId", "boundConvId"], (cur) => {
+    if (patch.enabled && patch.lockToSession && !cur.boundTabId && activeTabId) {
+      patch.boundTabId = activeTabId;
+      patch.boundConvId = activeConvId || "";
+    }
+    chrome.storage.local.set(patch, () => {
+      showToast("全部配置已保存并实时同步到主推进会话");
+    });
   });
 }
 
 async function pollTelemetry() {
   try {
-    const res = await chrome.runtime.sendMessage({ type: "GET_ACTIVE_TELEMETRY" });
-    if (!res || !res.ok || !res.telemetry) return;
+    const res = await chrome.runtime.sendMessage({
+      type: "GET_ACTIVE_TELEMETRY"
+    });
+    if (!res || !res.ok) return;
     activeWindowId = res.windowId;
+    activeTabId = res.tabId;
+    activeConvId = res.convId || "";
+
+    const lockTextEl = document.getElementById("lockStatusText");
+    if (!res.lockToSession) {
+      lockTextEl.textContent = `🌐 全局模式 (共打开 ${res.totalGeminiTabs || 0} 个标签页)`;
+    } else if (res.boundTabId) {
+      const isCurrent = res.tabId === res.boundTabId;
+      const cid = res.boundConvId ? res.boundConvId.slice(0, 8) : "新对话";
+      lockTextEl.textContent = isCurrent
+        ? `🔒 已锁定本页 (Tab#${res.boundTabId} · ${cid})`
+        : `🔒 锁定在 Tab#${res.boundTabId} (${cid}) · 当前页只读`;
+    } else {
+      lockTextEl.textContent = "🔒 单会话锁定：待绑定目标标签页";
+    }
+
+    if (!res.telemetry) return;
     const t = res.telemetry;
 
     document.getElementById("livePhase").textContent = t.phase || "IDLE";
@@ -422,13 +527,15 @@ async function pollTelemetry() {
     document.getElementById("liveCtx").textContent = `U:${t.userCount || 0}/M:${
       t.modelCount || 0
     } (~${kTok}T)`;
-    document.getElementById("liveUp").textContent = `${t.upstreamState || "IDLE"} (${(
-      (t.upstreamBytes || 0) / 1024
-    ).toFixed(1)}KB)`;
+    const subInfo =
+      t.execSubstate === "TOOL_OR_THINKING" ? " [思考/工具]" : "";
+    document.getElementById("liveUp").textContent = `${
+      t.upstreamState || "IDLE"
+    }${subInfo}`;
     document.getElementById("liveProg").textContent =
       t.mode === "queue"
         ? `队列 ${t.queueIndex || 0}/${t.queueTotal || 0}`
-        : `${t.replyCount || 0}/${t.maxReplies || 20} 轮`;
+        : `${t.replyCount || 0}/${t.maxReplies || 25} 轮`;
 
     const holdInfo =
       t.consecutiveBranchHits > 0
@@ -439,6 +546,17 @@ async function pollTelemetry() {
     } 次${holdInfo}`;
     document.getElementById("livePreview").textContent =
       t.latestModelPreview || "暂无模型回复摘要...";
+
+    // 同步远程人工核验审批栏
+    const revBox = document.getElementById("remoteReviewBox");
+    if (t.phase === "WAIT_REVIEW") {
+      revBox.style.display = "flex";
+      document.getElementById("remoteReviewTitle").textContent = `🔍 ${
+        t.reviewReason || "待人工核验截图或里程碑"
+      }`;
+    } else {
+      revBox.style.display = "none";
+    }
   } catch (_) {}
 }
 
@@ -447,9 +565,112 @@ document.addEventListener("DOMContentLoaded", () => {
   pollTelemetry();
   setInterval(pollTelemetry, 1500);
 
-  document.getElementById("mode").addEventListener("change", syncModeVisibility);
+  document.getElementById("mode").addEventListener("change", syncSectionVisibility);
+  document
+    .getElementById("periodicAnchorEnabled")
+    .addEventListener("change", syncSectionVisibility);
+  document
+    .getElementById("tokenHandoffEnabled")
+    .addEventListener("change", syncSectionVisibility);
+
   document.getElementById("enabled").addEventListener("change", saveForm);
+  document.getElementById("lockToSession").addEventListener("change", saveForm);
   document.getElementById("saveBtn").addEventListener("click", saveForm);
+
+  document
+    .getElementById("bindCurrentTabBtn")
+    .addEventListener("click", async () => {
+      const res = await chrome.runtime.sendMessage({
+        type: "BIND_SESSION_TO_ACTIVE_TAB",
+        tabId: activeTabId
+      });
+      if (res && res.ok) {
+        showToast(
+          `已锁定 Tab#${res.boundTabId} (${
+            res.boundConvId ? res.boundConvId.slice(0, 8) : "新会话"
+          })`
+        );
+        pollTelemetry();
+      } else {
+        showToast((res && res.error) || "绑定失败", "#f87171");
+      }
+    });
+
+  // 预设装载、导入、导出
+  document.getElementById("applyPresetBtn").addEventListener("click", () => {
+    const pid = document.getElementById("presetSelect").value;
+    const preset = BUILTIN_PRESETS[pid];
+    if (!preset) return;
+    applyPresetObjectToForm(preset);
+    chrome.storage.local.set({ queueIndex: 0 }, () => {
+      document.getElementById("queueIdxLabel").textContent = "0";
+    });
+    saveForm();
+    showToast(`已装载「${preset.name}」并重置队列到第 1 步`);
+  });
+
+  document.getElementById("exportPresetBtn").addEventListener("click", () => {
+    const payload = buildFormPatch();
+    delete payload.enabled;
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: "application/json"
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `gemini-watcher-preset-${payload.activePresetId || "custom"}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast("当前专案预设已导出为 JSON");
+  });
+
+  document.getElementById("importPresetBtn").addEventListener("click", () => {
+    document.getElementById("importPresetFile").click();
+  });
+
+  document
+    .getElementById("importPresetFile")
+    .addEventListener("change", (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const parsed = JSON.parse(String(reader.result || "{}"));
+          applyPresetObjectToForm(parsed);
+          saveForm();
+          showToast("已成功导入并应用 JSON 专案配置");
+        } catch (err) {
+          showToast("JSON 格式解析失败: " + err.message, "#f87171");
+        }
+      };
+      reader.readAsText(file);
+      e.target.value = "";
+    });
+
+  // 远程人工核验通过/打回
+  document
+    .getElementById("remoteApproveBtn")
+    .addEventListener("click", async () => {
+      await chrome.runtime.sendMessage({
+        type: "DISPATCH_TO_GEMINI_TAB",
+        payload: { action: "REVIEW_APPROVE" }
+      });
+      document.getElementById("remoteReviewNote").value = "";
+      showToast("已放行核验检查点，继续推进下一步");
+    });
+
+  document
+    .getElementById("remoteRejectBtn")
+    .addEventListener("click", async () => {
+      const note = document.getElementById("remoteReviewNote").value;
+      await chrome.runtime.sendMessage({
+        type: "DISPATCH_TO_GEMINI_TAB",
+        payload: { action: "REVIEW_REJECT", note }
+      });
+      document.getElementById("remoteReviewNote").value = "";
+      showToast("已发送瑕疵批注原地打回重修", "#fbbf24");
+    });
 
   document.getElementById("addRuleBtn").addEventListener("click", () => {
     currentRules.push({
@@ -457,7 +678,9 @@ document.addEventListener("DOMContentLoaded", () => {
       name: `自定义分支 #${currentRules.length + 1}`,
       enabled: true,
       matchType: "keywords",
+      matchScope: "strip_code",
       pattern: "",
+      excludePattern: "",
       action: "inject_hold",
       targetStep: 1,
       template:
@@ -466,16 +689,7 @@ document.addEventListener("DOMContentLoaded", () => {
     renderRulesEditor();
   });
 
-  document.getElementById("resetRulesBtn").addEventListener("click", () => {
-    currentRules = cloneRules(DEFAULT_BRANCH_RULES);
-    renderRulesEditor();
-    showToast("已恢复预设分支规则（点击底部保存生效）", "#93c5fd");
-  });
-
-  document.getElementById("runTestBtn").addEventListener("click", () => {
-    const sample = document.getElementById("testSampleInput").value;
-    testRulesAgainstSample(sample);
-  });
+  document.getElementById("runTestBtn").addEventListener("click", runSandboxTest);
 
   document.getElementById("resetQueueIdx").addEventListener("click", (e) => {
     e.preventDefault();
@@ -496,16 +710,18 @@ document.addEventListener("DOMContentLoaded", () => {
         branched ? `已命中分支 [${branched}] 并发送追问` : "已触发单步推进"
       );
     } else {
-      showToast((res && res.error) || "未找到活跃的 Gemini 页面", "#f87171");
+      showToast((res && res.error) || "未找到目标 Gemini 页面", "#f87171");
     }
   });
 
-  document.getElementById("openSidePanelBtn").addEventListener("click", async () => {
-    await chrome.runtime.sendMessage({
-      type: "OPEN_SIDEPANEL",
-      windowId: activeWindowId
+  document
+    .getElementById("openSidePanelBtn")
+    .addEventListener("click", async () => {
+      await chrome.runtime.sendMessage({
+        type: "OPEN_SIDEPANEL",
+        windowId: activeWindowId
+      });
     });
-  });
 
   document.getElementById("exportBtn").addEventListener("click", async () => {
     const res = await chrome.runtime.sendMessage({
@@ -525,7 +741,7 @@ document.addEventListener("DOMContentLoaded", () => {
     a.download = `gemini-watcher-log-${Date.now()}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    showToast("日志已导出下载");
+    showToast("运行日志已导出下载");
   });
 
   chrome.storage.onChanged.addListener((changes) => {
@@ -535,7 +751,9 @@ document.addEventListener("DOMContentLoaded", () => {
       );
     }
     if (changes.enabled) {
-      document.getElementById("enabled").checked = Boolean(changes.enabled.newValue);
+      document.getElementById("enabled").checked = Boolean(
+        changes.enabled.newValue
+      );
     }
   });
 });

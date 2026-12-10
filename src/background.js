@@ -1,69 +1,18 @@
 /**
- * GeminiWatcher Background Service Worker
+ * GeminiWatcher v1.2 Background Service Worker
  * 职责：
  * 1. 防丢弃保护：锁定所有 gemini.google.com 标签页 autoDiscardable = false
- * 2. 双向心跳枢纽：维持与 Content Script 的长连接，记录每个标签页实时状态
+ * 2. 单会话锁定路由：识别被绑定的主推进标签页 (boundTabId + boundConvId)，杜绝多开窗口串台误刷新
  * 3. 连通性探测：在执行自动刷新前先做真实网络探测，防止断网刷新坠入恐龙错误页
- * 4. 硬件级假死看门狗：chrome.alarms + 内存巡检，当主线程卡死/心跳丢失时安全自愈刷新
- * 5. 系统通知与 SidePanel 调度
+ * 4. 分级硬假死看门狗：区分普通状态与工具/编译运行态，仅对已绑定的活跃主会话做假死自愈刷新
  */
+
+importScripts("/src/presets.js");
+
+const { DEFAULT_CONFIG, GENERAL_BRANCH_RULES } = globalThis.GW_SHARED;
 
 const NOTIFICATION_ICON =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAACXBIWXMAAAsTAAALEwEAmpwYAAAAPUlEQVR4nO3BMQEAAADCoPVPbQwfoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+BsYAAAF7hZJ0AAAAAElFTkSuQmCC";
-
-const DEFAULT_BRANCH_RULES = [
-  {
-    id: "rule_error_fix",
-    name: "报错/异常原地修复",
-    enabled: true,
-    matchType: "keywords",
-    pattern: "Traceback (most recent call last), SyntaxError:, TypeError:, ReferenceError:, CompilerError, Build failed, 编译失败, 运行报错, fatal error:",
-    action: "inject_hold",
-    targetStep: 1,
-    template: "检测到上一轮回复中存在报错或异常（命中 `{{matched}}`）：\n> {{snippet}}\n\n请直接定位根因并输出修复后的完整代码与验证步骤，解决前暂不进入下一阶段。"
-  },
-  {
-    id: "rule_anti_lazy",
-    name: "反偷懒省略追责补全",
-    enabled: true,
-    matchType: "regex",
-    pattern: "(\\/\\/\\s*\\.\\.\\.\\s*(其余|剩余|省略|略)|#\\s*\\.\\.\\.\\s*(其余|剩余|省略|略)|\\/\\*\\s*\\.\\.\\.\\s*\\*\\/|其余代码保持不变|此处省略具体实现|TODO:\\s*implement)",
-    action: "inject_hold",
-    targetStep: 1,
-    template: "检测到上一轮输出包含省略占位符（`{{matched}}`）。请不要省略任何逻辑，直接补全完整、可直接编译运行的实现代码。"
-  },
-  {
-    id: "rule_auto_decide",
-    name: "遇到询问方案自动拍板",
-    enabled: false,
-    matchType: "keywords",
-    pattern: "请告诉我你的选择, 你更倾向于哪种方案, 请确认是否继续, 需要我先实现哪一个",
-    action: "inject_hold",
-    targetStep: 1,
-    template: "请直接采用工程架构最稳健、完整度最高的最优方案立刻执行，无需等待人工二次确认。"
-  }
-];
-
-const DEFAULT_CONFIG = {
-  enabled: false,
-  mode: "loop", // "loop" | "queue"
-  loopPrompt: "请继续推进下一步，保持上下文连贯，直接给出完整具体的实现。",
-  queueText: "第一步：梳理整体架构与关键边界条件\n---\n第二步：实现核心模块完整代码并自检潜在缺陷\n---\n第三步：补充极端场景容错与验证用例",
-  queueIndex: 0,
-  branchingEnabled: true,
-  maxConsecutiveBranchHits: 3,
-  branchRules: DEFAULT_BRANCH_RULES,
-  stopKeywords: "[TASK_DONE], [全部完成]",
-  silenceMs: 3500,
-  maxReplies: 20,
-  stalledSec: 75,
-  hardFreezeSec: 45,
-  retryBeforeReload: 1,
-  maxReloads: 5,
-  audioKeepAlive: true,
-  autoReloadOnStall: true,
-  notifyOnEvents: true
-};
 
 // tabId -> session telemetry
 const tabSessions = new Map();
@@ -71,6 +20,12 @@ const pendingReloadWaiters = new Set();
 
 function isGeminiUrl(url) {
   return typeof url === "string" && url.startsWith("https://gemini.google.com/");
+}
+
+function extractConvIdFromUrl(url) {
+  if (!url || typeof url !== "string") return "";
+  const m = url.match(/\/app\/([a-zA-Z0-9_-]+)/);
+  return m ? m[1] : "";
 }
 
 async function lockTabAntiDiscard(tabId) {
@@ -125,7 +80,9 @@ async function probeGeminiConnectivity(timeoutMs = 5000) {
 
 async function getConfig() {
   return new Promise((resolve) => {
-    chrome.storage.local.get(DEFAULT_CONFIG, (cfg) => resolve({ ...DEFAULT_CONFIG, ...cfg }));
+    chrome.storage.local.get(DEFAULT_CONFIG, (cfg) =>
+      resolve({ ...DEFAULT_CONFIG, ...cfg })
+    );
   });
 }
 
@@ -141,6 +98,16 @@ async function pushNotification(title, message) {
       priority: 1
     });
   } catch (_) {}
+}
+
+function isTabAuthorizedForWatchdog(tabId, session, cfg) {
+  if (!cfg.enabled) return false;
+  if (!cfg.lockToSession) return Boolean(session && session.monitoringActive);
+  if (cfg.boundTabId && tabId !== cfg.boundTabId) return false;
+  if (cfg.boundConvId && session.convId && session.convId !== cfg.boundConvId) {
+    return false;
+  }
+  return Boolean(session && session.monitoringActive);
 }
 
 async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
@@ -163,8 +130,19 @@ async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
     return { ok: false, skipped: "not gemini url" };
   }
 
+  // 单会话锁定校验：绝不刷新未被锁定的旁路观测标签页
+  if (cfg.lockToSession && cfg.boundTabId && tabId !== cfg.boundTabId) {
+    return { ok: false, skipped: "not bound target tab" };
+  }
+
   const session = tabSessions.get(tabId) || {};
-  const nextReloadCount = (Number(snapshotPayload.reloadCount ?? session.reloadCount) || 0) + 1;
+  // 处于人工核验检查点或等待工具授权时，绝不触发自动刷新
+  if (session.phase === "WAIT_REVIEW" || session.phase === "WAIT_APPROVAL") {
+    return { ok: false, skipped: `protected phase ${session.phase}` };
+  }
+
+  const nextReloadCount =
+    (Number(snapshotPayload.reloadCount ?? session.reloadCount) || 0) + 1;
 
   if (nextReloadCount > Number(cfg.maxReloads || 5)) {
     await chrome.storage.local.set({ enabled: false });
@@ -175,8 +153,7 @@ async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
     return { ok: false, skipped: "maxReloads exceeded" };
   }
 
-  const convMatch = tab.url.match(/\/app\/([a-zA-Z0-9_-]+)/);
-  const convId = convMatch ? convMatch[1] : "";
+  const convId = extractConvIdFromUrl(tab.url);
 
   const recoveryRecord = {
     tabId,
@@ -186,8 +163,14 @@ async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
     timestamp: Date.now(),
     reloadCount: nextReloadCount,
     replyCount: snapshotPayload.replyCount ?? session.replyCount ?? 0,
+    mainStepSentCount:
+      snapshotPayload.mainStepSentCount ?? session.mainStepSentCount ?? 0,
     branchHitCount: snapshotPayload.branchHitCount ?? session.branchHitCount ?? 0,
-    consecutiveBranchHits: snapshotPayload.consecutiveBranchHits ?? session.consecutiveBranchHits ?? 0,
+    consecutiveBranchHits:
+      snapshotPayload.consecutiveBranchHits ?? session.consecutiveBranchHits ?? 0,
+    handoffSentWaitingFinal: Boolean(
+      snapshotPayload.handoffSentWaitingFinal ?? session.handoffSentWaitingFinal
+    ),
     lastSentPrompt: snapshotPayload.lastSentPrompt ?? session.lastSentPrompt ?? "",
     preReloadUserCount: snapshotPayload.userCount ?? session.userCount ?? 0,
     preReloadModelCount: snapshotPayload.modelCount ?? session.modelCount ?? 0
@@ -220,7 +203,10 @@ async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
           pendingReloadWaiters.delete(tabId);
           await chrome.tabs.reload(tabId, { bypassCache: false });
           await lockTabAntiDiscard(tabId);
-          await pushNotification("网络已恢复，已自动刷新会话", `第 ${nextReloadCount} 次自愈刷新`);
+          await pushNotification(
+            "网络已恢复，已自动刷新会话",
+            `第 ${nextReloadCount} 次自愈刷新`
+          );
           return;
         }
       }
@@ -232,7 +218,10 @@ async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
 
   await chrome.tabs.reload(tabId, { bypassCache: false });
   await lockTabAntiDiscard(tabId);
-  await pushNotification("触发失活自愈刷新", `${reason}（第 ${nextReloadCount}/${cfg.maxReloads} 次）`);
+  await pushNotification(
+    "触发失活自愈刷新",
+    `${reason}（第 ${nextReloadCount}/${cfg.maxReloads} 次）`
+  );
   return { ok: true, reloadCount: nextReloadCount };
 }
 
@@ -240,21 +229,54 @@ async function inspectFrozenTabs() {
   const cfg = await getConfig();
   if (!cfg.enabled || !cfg.autoReloadOnStall) return;
 
-  const freezeLimitMs = Math.max(25, Number(cfg.hardFreezeSec) || 45) * 1000;
+  const baseFreezeMs = Math.max(25, Number(cfg.hardFreezeSec) || 45) * 1000;
   const now = Date.now();
 
   for (const [tabId, session] of tabSessions.entries()) {
-    if (!session.monitoringActive) continue;
+    if (!isTabAuthorizedForWatchdog(tabId, session, cfg)) continue;
+    if (session.phase === "WAIT_REVIEW" || session.phase === "WAIT_APPROVAL") {
+      continue;
+    }
+
+    // 若最后已知状态为工具编译/深度思考中，同步放宽主线程心跳容忍度
+    const effectiveLimitMs =
+      session.execSubstate === "TOOL_OR_THINKING"
+        ? Math.max(baseFreezeMs, 120 * 1000)
+        : baseFreezeMs;
+
     const silenceAge = now - (session.lastPingAt || now);
-    if (silenceAge > freezeLimitMs && !pendingReloadWaiters.has(tabId)) {
+    if (silenceAge > effectiveLimitMs && !pendingReloadWaiters.has(tabId)) {
       session.lastPingAt = now;
       await executeSafeReload(
         tabId,
-        `标签页主线程心跳丢失 (${Math.round(silenceAge / 1000)}s)`,
+        `主推进标签页心跳丢失 (${Math.round(silenceAge / 1000)}s)`,
         session
       );
     }
   }
+}
+
+// 挑选优先展示与控制的 Gemini 标签页（优先已绑定标签页，其次当前激活标签页）
+async function resolveTargetGeminiTab(preferredTabId = null) {
+  const cfg = await getConfig();
+  const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
+  if (!tabs.length) return { tab: null, cfg, allTabsCount: 0 };
+
+  let target = null;
+  if (preferredTabId) {
+    target = tabs.find((t) => t.id === preferredTabId) || null;
+  }
+  if (!target && cfg.lockToSession && cfg.boundTabId) {
+    target = tabs.find((t) => t.id === cfg.boundTabId) || null;
+  }
+  if (!target && cfg.lockToSession && cfg.boundConvId) {
+    target =
+      tabs.find((t) => extractConvIdFromUrl(t.url) === cfg.boundConvId) || null;
+  }
+  if (!target) {
+    target = tabs.find((t) => t.active) || tabs[0];
+  }
+  return { tab: target, cfg, allTabsCount: tabs.length };
 }
 
 chrome.runtime.onConnect.addListener((port) => {
@@ -331,6 +353,35 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         break;
       }
 
+      case "BIND_SESSION_TO_ACTIVE_TAB": {
+        const tabs = await chrome.tabs.query({
+          url: "https://gemini.google.com/*"
+        });
+        const target =
+          (msg.tabId && tabs.find((t) => t.id === msg.tabId)) ||
+          tabs.find((t) => t.active) ||
+          tabs[0];
+        if (!target || !target.id) {
+          sendResponse({ ok: false, error: "未找到打开的 Gemini 标签页" });
+          return;
+        }
+        const convId = extractConvIdFromUrl(target.url);
+        const patch = {
+          boundTabId: target.id,
+          boundConvId: convId
+        };
+        if (typeof msg.enable === "boolean") {
+          patch.enabled = msg.enable;
+        }
+        await chrome.storage.local.set(patch);
+        sendResponse({
+          ok: true,
+          boundTabId: target.id,
+          boundConvId: convId
+        });
+        break;
+      }
+
       case "REQUEST_SAFE_RELOAD": {
         if (!senderTabId) {
           sendResponse({ ok: false, error: "missing tabId" });
@@ -368,34 +419,40 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       case "GET_ACTIVE_TELEMETRY": {
-        const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
-        const activeTab = tabs.find((t) => t.active) || tabs[0] || null;
-        const telemetry = activeTab && tabSessions.get(activeTab.id)
-          ? tabSessions.get(activeTab.id)
-          : null;
+        const tabs = await chrome.tabs.query({
+          url: "https://gemini.google.com/*"
+        });
+        const activeTab = tabs.find((t) => t.active) || null;
+        const { tab: boundOrActive, cfg } = await resolveTargetGeminiTab();
+        const displayTab = activeTab || boundOrActive;
+        const telemetry =
+          displayTab && tabSessions.get(displayTab.id)
+            ? tabSessions.get(displayTab.id)
+            : null;
         sendResponse({
           ok: true,
-          tabId: activeTab ? activeTab.id : null,
-          windowId: activeTab ? activeTab.windowId : null,
-          url: activeTab ? activeTab.url : "",
+          tabId: displayTab ? displayTab.id : null,
+          windowId: displayTab ? displayTab.windowId : null,
+          url: displayTab ? displayTab.url : "",
+          convId: displayTab ? extractConvIdFromUrl(displayTab.url) : "",
+          boundTabId: cfg.boundTabId,
+          boundConvId: cfg.boundConvId,
+          lockToSession: cfg.lockToSession,
+          totalGeminiTabs: tabs.length,
           telemetry
         });
         break;
       }
 
       case "DISPATCH_TO_GEMINI_TAB": {
-        const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
-        const target =
-          (msg.tabId && tabs.find((t) => t.id === msg.tabId)) ||
-          tabs.find((t) => t.active) ||
-          tabs[0];
+        const { tab: target } = await resolveTargetGeminiTab(msg.tabId || null);
         if (!target || !target.id) {
-          sendResponse({ ok: false, error: "未找到打开的 Gemini 标签页" });
+          sendResponse({ ok: false, error: "未找到目标 Gemini 标签页" });
           return;
         }
         try {
           const resp = await chrome.tabs.sendMessage(target.id, msg.payload);
-          sendResponse({ ok: true, resp });
+          sendResponse({ ok: true, tabId: target.id, resp });
         } catch (err) {
           sendResponse({ ok: false, error: String(err) });
         }
@@ -415,17 +472,27 @@ chrome.tabs.onUpdated.addListener((tabId, _changeInfo, tab) => {
   }
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => {
+chrome.tabs.onRemoved.addListener(async (tabId) => {
   tabSessions.delete(tabId);
   pendingReloadWaiters.delete(tabId);
   chrome.storage.local.remove(`gw_recovery_tab_${tabId}`);
+
+  // 若被关闭的恰好是当前绑定锁定的标签页，清空 boundTabId（保留 boundConvId 以便重开同 URL 接管，同时若无 convId 则自动暂停）
+  const cfg = await getConfig();
+  if (cfg.boundTabId === tabId) {
+    if (cfg.boundConvId) {
+      await chrome.storage.local.set({ boundTabId: null });
+    } else {
+      await chrome.storage.local.set({ boundTabId: null, enabled: false });
+    }
+  }
 });
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.storage.local.get(null, (existing) => {
     const merged = { ...DEFAULT_CONFIG, ...existing };
     if (!Array.isArray(merged.branchRules)) {
-      merged.branchRules = DEFAULT_BRANCH_RULES;
+      merged.branchRules = GENERAL_BRANCH_RULES;
     }
     chrome.storage.local.set(merged);
   });

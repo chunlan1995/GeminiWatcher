@@ -2,14 +2,14 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <title>GeminiWatcher 控制台</title>
+  <title>GeminiWatcher v1.2 控制台</title>
   <style>
     :root {
       color-scheme: dark;
     }
     body {
-      width: 376px;
-      min-width: 330px;
+      width: 388px;
+      min-width: 340px;
       margin: 0;
       padding: 13px;
       box-sizing: border-box;
@@ -18,19 +18,19 @@
       font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
       font-size: 12.5px;
     }
-    @media (min-width: 390px) {
+    @media (min-width: 400px) {
       body { width: 100%; }
     }
     .top-bar {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      margin-bottom: 10px;
+      margin-bottom: 9px;
       padding-bottom: 8px;
       border-bottom: 1px solid #1e293b;
     }
     .title {
-      font-size: 14.5px;
+      font-size: 14px;
       font-weight: 700;
       color: #f8fafc;
       display: flex;
@@ -38,19 +38,31 @@
       gap: 6px;
     }
     .pill {
-      font-size: 11px;
-      padding: 2px 8px;
+      font-size: 10.5px;
+      padding: 2px 7px;
       border-radius: 999px;
       background: #334155;
       color: #f8fafc;
-      font-weight: 600;
+      font-weight: 700;
     }
     .live-card {
       background: #1e293b;
       border: 1px solid #334155;
       border-radius: 10px;
       padding: 9px 10px;
-      margin-bottom: 11px;
+      margin-bottom: 10px;
+    }
+    .lock-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-top: 6px;
+      padding: 5px 8px;
+      border-radius: 6px;
+      background: #0f172a;
+      border: 1px solid #334155;
+      font-size: 11px;
     }
     .live-grid {
       display: grid;
@@ -72,6 +84,28 @@
       color: #cbd5e1;
       max-height: 42px;
       overflow: hidden;
+    }
+    .review-remote-box {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      background: rgba(120, 53, 15, 0.35);
+      border: 1px solid #f59e0b;
+      border-radius: 8px;
+      padding: 8px;
+      margin-bottom: 10px;
+    }
+    .preset-bar {
+      background: #172033;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 8px;
+      margin-bottom: 10px;
+    }
+    .preset-row {
+      display: flex;
+      gap: 6px;
+      margin-top: 5px;
     }
     .section-hdr {
       display: flex;
@@ -132,7 +166,6 @@
     textarea { resize: vertical; line-height: 1.4; }
     .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 
-    /* 条件分支规则卡片 */
     .rules-box {
       display: flex;
       flex-direction: column;
@@ -145,13 +178,11 @@
       border-radius: 8px;
       padding: 8px;
     }
-    .rule-card.disabled {
-      opacity: 0.58;
-    }
+    .rule-card.disabled { opacity: 0.56; }
     .rule-top {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 5px;
       margin-bottom: 6px;
     }
     .rule-top input[type="text"] {
@@ -172,11 +203,12 @@
       cursor: pointer;
     }
     .mini-btn:hover { background: #334155; }
+    .mini-btn.accent { background: #0f766e; border-color: #14b8a6; color: #fff; }
     .mini-btn.danger { color: #fca5a5; border-color: rgba(248, 113, 113, 0.35); }
     .mini-btn.danger:hover { background: rgba(239, 68, 68, 0.2); }
-    .rule-row {
+    .rule-row2 {
       display: grid;
-      grid-template-columns: 112px 1fr;
+      grid-template-columns: 1fr 1fr;
       gap: 6px;
       margin-bottom: 6px;
     }
@@ -188,8 +220,8 @@
     }
     .rule-action-row select { flex: 1; padding: 4px 6px; font-size: 11.5px; background: #0f172a; }
     .rule-action-row input[type="number"] {
-      width: 66px;
-      flex: 0 0 66px;
+      width: 64px;
+      flex: 0 0 64px;
       padding: 4px 6px;
       font-size: 11.5px;
       background: #0f172a;
@@ -199,6 +231,7 @@
       font-size: 11.5px;
       padding: 5px 7px;
     }
+    .rule-sub-input { margin-bottom: 6px; }
     .tester-box {
       background: #172033;
       border: 1px dashed #334155;
@@ -215,7 +248,7 @@
       padding: 6px 8px;
       border-radius: 6px;
       white-space: pre-wrap;
-      max-height: 110px;
+      max-height: 120px;
       overflow-y: auto;
       display: none;
     }
@@ -248,14 +281,19 @@
 <body>
   <div class="top-bar">
     <div class="title">
-      <span>GeminiWatcher</span>
+      <span>GeminiWatcher v1.2</span>
       <span id="livePhase" class="pill">未连接</span>
     </div>
     <button id="openSidePanelBtn" class="mini-btn">侧边栏常驻</button>
   </div>
 
+  <!-- 实时遥测与单会话绑定状态 -->
   <div class="live-card">
     <div id="liveDetail" style="font-size:11.5px;color:#93c5fd;">请打开 gemini.google.com 标签页</div>
+    <div class="lock-banner">
+      <span id="lockStatusText" style="color:#cbd5e1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">🔒 单会话锁定：未绑定</span>
+      <button type="button" id="bindCurrentTabBtn" class="mini-btn accent">锁定当前标签页</button>
+    </div>
     <div class="live-grid">
       <div class="live-item"><span>会话: </span><strong id="liveConv">--</strong></div>
       <div class="live-item"><span>网络: </span><strong id="liveNet">--</strong></div>
@@ -267,9 +305,38 @@
     <div id="livePreview" class="live-preview">等待上游回复遥测...</div>
   </div>
 
+  <!-- 远程人工核验审批框（当会话处于 WAIT_REVIEW 时自动弹出） -->
+  <div id="remoteReviewBox" class="review-remote-box">
+    <div id="remoteReviewTitle" style="font-size:11.5px;font-weight:700;color:#fcd34d;">🔍 待人工核验截图或里程碑</div>
+    <input type="text" id="remoteReviewNote" placeholder="输入像素/对齐/封包瑕疵批注以原地打回重修..." style="background:#0f172a;font-size:11.5px;" />
+    <div style="display:flex;gap:6px;">
+      <button type="button" id="remoteApproveBtn" style="background:#15803d;border-color:#22c55e;color:#fff;">✓ 核验通过 · 继续</button>
+      <button type="button" id="remoteRejectBtn" style="background:#b45309;border-color:#f59e0b;color:#fff;">✕ 打回重修 (不跳步)</button>
+    </div>
+  </div>
+
+  <!-- 工程专案预设档案切换 (内置 GMS v95.1 M0 专案) -->
+  <div class="preset-bar">
+    <label for="presetSelect" style="font-size:11px;font-weight:700;color:#93c5fd;display:flex;justify-content:space-between;">
+      <span>工程专案预设档案 (Profile Presets)</span>
+      <span id="presetBadge" style="color:#64748b;font-weight:400;">一键装载队列+铁律</span>
+    </label>
+    <div class="preset-row">
+      <select id="presetSelect" style="flex:1;padding:5px 7px;font-size:11.5px;background:#0f172a;"></select>
+      <button type="button" id="applyPresetBtn" class="mini-btn accent">装载预设</button>
+      <button type="button" id="exportPresetBtn" class="mini-btn" title="导出当前配置为 JSON">导出</button>
+      <button type="button" id="importPresetBtn" class="mini-btn" title="从 JSON 导入预设配置">导入</button>
+      <input type="file" id="importPresetFile" accept=".json" style="display:none;" />
+    </div>
+  </div>
+
   <div class="switch-row">
     <label for="enabled" style="font-weight:700;color:#f8fafc;">启用持续推进与失活自愈</label>
     <input type="checkbox" id="enabled" />
+  </div>
+  <div class="switch-row">
+    <label for="lockToSession">单会话隔离锁定 (多开其他窗口仅只读观测不串台)</label>
+    <input type="checkbox" id="lockToSession" />
   </div>
 
   <div class="section-hdr">
@@ -293,22 +360,23 @@
       <span>多步任务队列 (用 --- 或换行分隔)</span>
       <button type="button" id="resetQueueIdx" class="link-btn">重置到第1步</button>
     </label>
-    <textarea id="queueText" rows="4"></textarea>
-    <div class="hint">当前队列游标索引：<strong id="queueIdxLabel" style="color:#93c5fd;">0</strong>（命中「原地修正」分支时不会消耗步骤游标）</div>
+    <textarea id="queueText" rows="5"></textarea>
+    <div class="hint">当前队列游标索引：<strong id="queueIdxLabel" style="color:#93c5fd;">0</strong>（原地修正与人工打回均不消耗步号）</div>
   </div>
 
-  <!-- 条件分支动态路由引擎 -->
+  <!-- 条件分支动态路由与检查点引擎 -->
   <div class="section-hdr">
-    <span class="section-title">条件分支路由 (按回复动态切换话术)</span>
-    <div style="display:flex;gap:8px;">
-      <button type="button" id="addRuleBtn" class="link-btn">+ 新增规则</button>
-      <button type="button" id="resetRulesBtn" class="link-btn" style="color:#94a3b8;">恢复预设</button>
-    </div>
+    <span class="section-title">条件分支路由 (支持作用域与负向豁免词)</span>
+    <button type="button" id="addRuleBtn" class="link-btn">+ 新增规则</button>
   </div>
 
   <div class="switch-row">
-    <label for="branchingEnabled">启用基于上游回复的条件分支路由</label>
+    <label for="branchingEnabled">启用分作用域条件分支路由</label>
     <input type="checkbox" id="branchingEnabled" />
+  </div>
+  <div class="switch-row">
+    <label for="pauseOnImageArtifact">检测到回复含新渲染图像/PNG截图时自动挂起核验</label>
+    <input type="checkbox" id="pauseOnImageArtifact" />
   </div>
 
   <div class="field">
@@ -319,28 +387,59 @@
     <input type="number" id="maxConsecutiveBranchHits" min="1" max="15" />
   </div>
 
-  <div class="hint" style="margin-bottom:6px;">
-    自上而下匹配首条命中规则。模板可用变量：<code>{{matched}}</code> 命中词、<code>{{snippet}}</code> 上下文片段、<code>{{step}}</code> 当前步号、<code>{{turn}}</code> 轮次。
-  </div>
-
   <div id="rulesContainer" class="rules-box"></div>
 
   <div class="tester-box">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
-      <span style="font-size:11px;font-weight:600;color:#93c5fd;">分支规则实时演练沙盒</span>
+      <span style="font-size:11px;font-weight:600;color:#93c5fd;">作用域 & 豁免词演练沙盒</span>
       <button type="button" id="runTestBtn" class="mini-btn">测试匹配结果</button>
     </div>
-    <textarea id="testSampleInput" rows="2" placeholder="粘贴一段模拟的 Gemini 回复（如包含 TypeError: xxx 或 // ...其余省略），点击测试预览实际触发的话术..."></textarea>
+    <textarea id="testSampleInput" rows="2" placeholder="粘贴含 ```cpp 代码块或排错汇报的样本（测试 strip_code 剥离代码与 Build succeeded 豁免效果）..."></textarea>
     <div id="testResultBox" class="tester-out"></div>
   </div>
 
-  <div class="field">
-    <label for="stopKeywords">全局完成终止标志词 (最高优先级，命中即停机)</label>
-    <input type="text" id="stopKeywords" placeholder="例如: [TASK_DONE], 全部完成" />
+  <!-- 铁律周期锚点与高 Token 自动归档交接 -->
+  <div class="section-hdr">
+    <span class="section-title">长程铁律锚点 & 高水位自动归档</span>
+  </div>
+  <div class="switch-row">
+    <label for="periodicAnchorEnabled">周期性在主线指令末尾附带工程铁律锚点</label>
+    <input type="checkbox" id="periodicAnchorEnabled" />
+  </div>
+  <div id="anchorFields">
+    <div class="field">
+      <label for="periodicAnchorInterval">每隔 N 步主线指令注入一次锚点</label>
+      <input type="number" id="periodicAnchorInterval" min="1" max="20" />
+    </div>
+    <div class="field">
+      <label for="periodicAnchorText">工程铁律锚点文本</label>
+      <textarea id="periodicAnchorText" rows="2"></textarea>
+    </div>
   </div>
 
+  <div class="switch-row">
+    <label for="tokenHandoffEnabled">上下文 Token 超水位时自动归档 AGENTS.md 并停机</label>
+    <input type="checkbox" id="tokenHandoffEnabled" />
+  </div>
+  <div id="handoffFields">
+    <div class="field">
+      <label for="tokenHandoffLimit">触发归档交接的估算 Token 水位阈值</label>
+      <input type="number" id="tokenHandoffLimit" min="20000" step="10000" />
+    </div>
+    <div class="field">
+      <label for="tokenHandoffPrompt">阶段归档交接指令模板 (支持 {{tokens}}, {{step}})</label>
+      <textarea id="tokenHandoffPrompt" rows="3"></textarea>
+    </div>
+  </div>
+
+  <div class="field">
+    <label for="stopKeywords">全局完成终止标志词 (命中即停机)</label>
+    <input type="text" id="stopKeywords" placeholder="例如: [M0_DONE], [TASK_DONE], 全部完成" />
+  </div>
+
+  <!-- 分级看门狗与防休眠参数 -->
   <div class="section-hdr">
-    <span class="section-title">防休眠与自愈参数</span>
+    <span class="section-title">分级超时看门狗 & 防休眠参数</span>
   </div>
   <div class="row2">
     <div class="field">
@@ -352,25 +451,29 @@
       <input type="number" id="maxReplies" min="1" max="500" />
     </div>
     <div class="field">
-      <label for="stalledSec">失活自愈阈值 (秒)</label>
+      <label for="stalledSec">常规首包失活阈值 (秒)</label>
       <input type="number" id="stalledSec" min="20" step="5" />
     </div>
     <div class="field">
-      <label for="maxReloads">最大连续刷新次数</label>
-      <input type="number" id="maxReloads" min="1" max="20" />
+      <label for="toolStalledSec">思考/工具编译超时 (秒)</label>
+      <input type="number" id="toolStalledSec" min="60" step="30" />
     </div>
   </div>
 
+  <div class="switch-row">
+    <label for="autoApproveTools">自动点击工具权限确认弹窗 (允许 / 始终允许)</label>
+    <input type="checkbox" id="autoApproveTools" />
+  </div>
   <div class="switch-row">
     <label for="audioKeepAlive">静音 WebAudio 强力防后台休眠</label>
     <input type="checkbox" id="audioKeepAlive" />
   </div>
   <div class="switch-row">
-    <label for="autoReloadOnStall">失活/假死时自动安全刷新并续接</label>
+    <label for="autoReloadOnStall">失活/假死时自动安全刷新并无缝续接</label>
     <input type="checkbox" id="autoReloadOnStall" />
   </div>
   <div class="switch-row">
-    <label for="notifyOnEvents">关键事件发送系统桌面通知</label>
+    <label for="notifyOnEvents">核验挂起/工具授权/自愈时发送系统桌面通知</label>
     <input type="checkbox" id="notifyOnEvents" />
   </div>
 
@@ -381,6 +484,7 @@
   </div>
   <div id="toast"></div>
 
+  <script src="presets.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>
