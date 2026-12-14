@@ -225,5 +225,57 @@ test("classifyApprovalLabel and checkApprovalBlacklist work reliably", () => {
   assert.strictEqual(blk.blocked, true);
 });
 
+test("isEmptyOrDotsOnlyText distinguishes loading dots/placeholders from real output", () => {
+  assert.strictEqual(GW.isEmptyOrDotsOnlyText(""), true);
+  assert.strictEqual(GW.isEmptyOrDotsOnlyText("..."), true);
+  assert.strictEqual(GW.isEmptyOrDotsOnlyText("…"), true);
+  assert.strictEqual(GW.isEmptyOrDotsOnlyText("Gemini said\n..."), true);
+  assert.strictEqual(GW.isEmptyOrDotsOnlyText("Show thinking ···"), true);
+  assert.strictEqual(GW.isEmptyOrDotsOnlyText("正在思考..."), true);
+  assert.strictEqual(GW.isEmptyOrDotsOnlyText("好的，我来帮你修复这个问题。"), false);
+  assert.strictEqual(GW.isEmptyOrDotsOnlyText("Here is the fix."), false);
+});
+
+test("buildDeadlockRescuePrompt constructs clean continuation prompt with context", () => {
+  const prompt = GW.buildDeadlockRescuePrompt({
+    convUrl: "https://gemini.google.com/app/abc123",
+    recentTurns: [
+      { role: "user", text: "帮我重构登录模块" },
+      { role: "model", text: "已完成鉴权中间件，接下来需要更新路由。" }
+    ],
+    stuckUserPrompt: "继续更新路由并补单测",
+    reason: "刷新后仍卡在点点点"
+  });
+  assert.ok(prompt.includes("会话卡死自动续接"));
+  assert.ok(prompt.includes("https://gemini.google.com/app/abc123"));
+  assert.ok(prompt.includes("已完成鉴权中间件"));
+  assert.ok(prompt.includes("继续更新路由并补单测"));
+});
+
+test("migrateConfig populates v2.3.0 anti-stuck defaults for upgrading users", () => {
+  const { config, patch } = GW.migrateConfig({
+    migratedV210Simple: true,
+    migratedV220Hydrogen: true
+  });
+  assert.strictEqual(config.dotsStalledSec, 45);
+  assert.strictEqual(config.maxDeadlockStrikes, 2);
+  assert.strictEqual(config.autoMigrateOnDeadlock, false);
+  assert.strictEqual(config.migratedV230AntiStuck, true);
+  assert.strictEqual(patch.dotsStalledSec, 45);
+  assert.strictEqual(patch.migratedV230AntiStuck, true);
+});
+
+test("injected.js does not tee fetch streams via response.clone()", () => {
+  const injectedCode = fs
+    .readFileSync(path.join(ROOT, "src/injected.js"), "utf8")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/.*$/gm, "");
+  assert.strictEqual(
+    injectedCode.includes(".clone("),
+    false,
+    "injected.js must not call response.clone() on fetch streams"
+  );
+});
+
 console.log(`\nResult: ${passed} passed, ${failed} failed\n`);
 process.exit(failed > 0 ? 1 : 0);

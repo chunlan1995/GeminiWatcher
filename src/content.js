@@ -1,15 +1,16 @@
 /**
- * GeminiWatcher v2.1.0 Content Engine
+ * GeminiWatcher v2.3.0 Content Engine
  *
  * 两大运行角色：
  * A. 正常主对话模式：
  *    1. 输入框正上方悬浮 @挂载开关条：点击芯片即切换开/关（绝不往框里塞文字），发送时自动把开启的 @工具 挂载到消息最前方
  *    2. 极简智能自动推进：仅在回复要求用户输入「继续」时自动发送「继续」
- *    3. 独立会话选项分析 + 弹窗选答：有信息回馈时交给后台独立 Gemini 会话提炼可选回答并弹出选择框
- *    4. 零卡顿扫描、工具弹窗自动审批 + 高危黑名单拦截、上下文压缩保护、防休眠与 GitHub 更新重载提示
+ *    3. 独立 Hydrogen 会话选项分析 + 自动填充到输入框上方 UI（点击填入下方聊天框）
+ *    4. 防“点点点 (...)”卡死自愈：真实正文/思考进度追踪 + 三级解卡阶梯（停止重试 -> 网络探测安全刷新 -> 死锁熔断 + 一键开启新会话自动续接）
+ *    5. 零卡顿扫描、工具弹窗自动审批 + 高危黑名单拦截、上下文压缩保护、防休眠与 GitHub 更新重载提示
  *
  * B. 独立后台分析会话模式 (isAnalyzerTab = true)：
- *    接收主会话发来的最新回复 -> 在独立会话中让 Gemini 输出结构化可选回答 JSON -> 返回给主会话弹窗展示
+ *    接收主会话发来的最新回复 -> 切换至 Hydrogen 模型输出结构化可选回答 JSON -> 返回给主会话填充 UI
  */
 (() => {
   if (window.__GEMINI_WATCHER_CONTENT_ACTIVE__) return;
@@ -30,7 +31,9 @@
     checkApprovalBlacklist,
     detectCompactionText,
     isErrorBannerText,
-    isModelReplySystemError
+    isModelReplySystemError,
+    isEmptyOrDotsOnlyText,
+    buildDeadlockRescuePrompt
   } = globalThis.GW_SHARED;
 
   let config = { ...DEFAULT_CONFIG };
@@ -41,7 +44,7 @@
   const runtime = {
     tabId: null,
     isAnalyzerTab: false,
-    // IDLE | STREAMING | THINKING | COMPACTING | ANALYZING | OPT_PICK | SENDING | WAIT_APPROVAL | USER_TYPING
+    // IDLE | STREAMING | THINKING | COMPACTING | ANALYZING | OPT_PICK | SENDING | WAIT_APPROVAL | USER_TYPING | STUCK_DOTS | RECOVERING | DEADLOCKED
     phase: "IDLE",
     phaseDetail: "守护就绪",
     execSubstate: "NONE",
@@ -68,7 +71,24 @@
     compactingSinceAt: 0,
     compactionGraceUntil: 0,
     lastActivityAt: Date.now(),
+    lastProgressAt: Date.now(),
+    lastThoughtsAt: 0,
     lastThoughtsLength: 0,
+
+    // 防“点点点 (...)”卡死与死锁自愈状态
+    awaitingReplyForTurn: false,
+    localRetryCount: 0,
+    reloadCount: 0,
+    deadlockStrikes: 0,
+    deadlockReason: "",
+    lastStallProgressFp: "",
+    lastSentPrompt: "",
+    isHandlingStallLock: false,
+    lastStallHandledAt: 0,
+    lastReloadRequestedAt: 0,
+    rescueBannerDismissed: false,
+    dotsWaitingSec: 0,
+    hasAutoMigrated: false,
 
     upstreamState: "IDLE",
     upstreamStartAt: 0,
@@ -382,6 +402,28 @@
     return len;
   }
 
+  function measureLatestThoughtChars(models) {
+    if (!models || !models.length) return 0;
+    const lastModel = models[models.length - 1];
+    let total = 0;
+    const thoughtNodes = queryAllByList(selList("thoughts"), lastModel);
+    for (const node of thoughtNodes) {
+      total += (node.textContent || "").length;
+    }
+    return total;
+  }
+
+  function resetStallTrackingState(resetDeadline = true) {
+    runtime.localRetryCount = 0;
+    runtime.deadlockStrikes = 0;
+    runtime.deadlockReason = "";
+    runtime.lastStallProgressFp = "";
+    runtime.dotsWaitingSec = 0;
+    runtime.rescueBannerDismissed = false;
+    runtime.hasAutoMigrated = false;
+    if (resetDeadline) runtime.lastProgressAt = Date.now();
+  }
+
   function scanConversationContext(forceDeep = false) {
     const currentId = extractConversationId();
     if (
@@ -395,16 +437,40 @@
       runtime.lastAnalyzedResult = null;
       runtime.isAnalyzingOptions = false;
       runtime.upstreamState = "IDLE";
-      latestScopedCache = { el: null, rawLen: -1, scoped: { full: "", strip_code: "", tail_only: "" } };
+      runtime.awaitingReplyForTurn = false;
+      runtime.reloadCount = 0;
+      runtime.lastThoughtsLength = 0;
+      runtime.lastThoughtsAt = 0;
+      resetStallTrackingState(true);
+      latestScopedCache = {
+        el: null,
+        rawLen: -1,
+        scoped: { full: "", strip_code: "", tail_only: "" }
+      };
       closeOptionModal();
+      if (
+        runtime.phase === "STUCK_DOTS" ||
+        runtime.phase === "RECOVERING" ||
+        runtime.phase === "DEADLOCKED"
+      ) {
+        setPhase("IDLE", "守护就绪");
+      }
     }
     runtime.convId = currentId;
     if (currentId) runtime.lastObservedConvId = currentId;
 
+    const prevUserTurns = runtime.userTurns;
+    const prevModelTurns = runtime.modelTurns;
     const users = queryUserElements();
     const models = queryModelElements();
     runtime.userTurns = users.length;
     runtime.modelTurns = models.length;
+
+    if (users.length > prevUserTurns && prevUserTurns > 0) {
+      runtime.awaitingReplyForTurn = true;
+      runtime.lastProgressAt = Date.now();
+      runtime.lastThoughtsLength = 0;
+    }
 
     let chars = 0;
     for (let i = 0; i < users.length; i++) {
@@ -415,14 +481,53 @@
     }
     runtime.estTokens = Math.round(chars / 1.6);
 
+    const thoughtChars = measureLatestThoughtChars(models);
+    if (thoughtChars > runtime.lastThoughtsLength) {
+      runtime.lastThoughtsLength = thoughtChars;
+      runtime.lastThoughtsAt = Date.now();
+      runtime.lastProgressAt = Date.now();
+      runtime.lastActivityAt = Date.now();
+    } else if (models.length !== prevModelTurns) {
+      runtime.lastThoughtsLength = thoughtChars;
+    }
+
     const scoped = extractLatestScopedTexts(forceDeep);
     if (models.length) {
       const mTxt = scoped.full;
-      if (mTxt.length !== runtime.latestModelChars) {
+      const hasRealOutput = Boolean(mTxt && !isEmptyOrDotsOnlyText(mTxt));
+      const realTextGrew =
+        hasRealOutput &&
+        (mTxt.length > runtime.latestModelChars || models.length > prevModelTurns);
+
+      if (realTextGrew) {
+        runtime.lastProgressAt = Date.now();
+        runtime.lastActivityAt = Date.now();
+        runtime.awaitingReplyForTurn = false;
+        if (
+          runtime.localRetryCount > 0 ||
+          runtime.deadlockStrikes > 0 ||
+          runtime.dotsWaitingSec > 0 ||
+          runtime.phase === "STUCK_DOTS" ||
+          runtime.phase === "RECOVERING" ||
+          runtime.phase === "DEADLOCKED"
+        ) {
+          resetStallTrackingState(false);
+          if (
+            runtime.phase === "STUCK_DOTS" ||
+            runtime.phase === "RECOVERING" ||
+            runtime.phase === "DEADLOCKED"
+          ) {
+            setPhase("STREAMING", "已恢复正常输出...");
+          }
+          renderMountBar();
+        }
+      } else if (mTxt.length !== runtime.latestModelChars && hasRealOutput) {
         runtime.lastActivityAt = Date.now();
       }
-      runtime.latestModelChars = mTxt.length;
-      runtime.latestModelPreview = mTxt.replace(/\s+/g, " ").slice(-140);
+      runtime.latestModelChars = hasRealOutput ? mTxt.length : 0;
+      runtime.latestModelPreview = hasRealOutput
+        ? mTxt.replace(/\s+/g, " ").slice(-140)
+        : "";
     } else {
       runtime.latestModelChars = 0;
       runtime.latestModelPreview = "";
@@ -722,14 +827,18 @@
         execInsertTextSafe(editor, `@${toolName}`);
 
         let clickedChip = false;
-        const deadline = Date.now() + 420;
+        const deadline = Date.now() + 480;
         while (Date.now() < deadline) {
           await new Promise((r) => setTimeout(r, 65));
           const opt = findMentionMenuOption(toolName);
           if (opt) {
             triggerRobustButtonClick(opt);
             clickedChip = true;
-            await new Promise((r) => setTimeout(r, 140));
+            await new Promise((r) => setTimeout(r, 180));
+            const closeWait = Date.now() + 260;
+            while (Date.now() < closeWait && findMentionMenuOption(toolName)) {
+              await new Promise((r) => setTimeout(r, 55));
+            }
             break;
           }
         }
@@ -866,6 +975,17 @@
     }
   }
 
+  function markPromptDispatched(promptText) {
+    const clean = String(promptText || "").trim();
+    if (clean) runtime.lastSentPrompt = clean.slice(0, 2000);
+    runtime.awaitingReplyForTurn = true;
+    runtime.lastProgressAt = Date.now();
+    runtime.lastActivityAt = Date.now();
+    runtime.lastThoughtsLength = 0;
+    runtime.dotsWaitingSec = 0;
+    runtime.rescueBannerDismissed = false;
+  }
+
   async function injectAndSendPrompt(promptText, statusPrefix = "") {
     if (runtime.isSendingLock) return false;
     runtime.isSendingLock = true;
@@ -884,7 +1004,7 @@
       await writePromptWithOptionalMount(editor, promptText, true);
       const delivered = await dispatchInternalSend(editor, false);
       if (delivered) {
-        runtime.lastActivityAt = Date.now();
+        markPromptDispatched(promptText);
         runtime.lastUserEditAt = 0;
         setPhase("STREAMING", `${statusPrefix ? statusPrefix + " · " : ""}已发送，等待回复...`);
         addLog("ok", `${statusPrefix ? `[${statusPrefix}] ` : ""}已发送: ${promptText.slice(0, 40)}`);
@@ -923,6 +1043,8 @@
       await writePromptWithOptionalMount(editor, rawDraft, true);
       const sent = await dispatchInternalSend(editor, false);
       if (sent) {
+        resetStallTrackingState(true);
+        markPromptDispatched(rawDraft);
         addLog("ok", `发送时已自动前置挂载: ${missingTools.map((t) => "@" + t).join(" ")}`);
         updateMountBarStatus(`✓ 已挂载 ${missingTools.length} 个 @工具并发送`);
       } else {
@@ -982,20 +1104,25 @@
           e.keyCode !== 229 &&
           !runtime.userComposing
         ) {
+          const editor = findEditor();
+          const draft = editor ? (editor.innerText || "").trim() : "";
           const activeTools = getActiveMountToolNames();
           if (!activeTools.length) {
             runtime.lastUserEditAt = 0;
+            if (draft) {
+              resetStallTrackingState(true);
+              markPromptDispatched(draft);
+            }
             return;
           }
-          const editor = findEditor();
-          if (!editor) return;
-          const draft = (editor.innerText || "").trim();
-          if (!draft) return;
+          if (!editor || !draft) return;
           const missing = activeTools.filter(
             (t) => !draft.toLowerCase().includes(`@${t.toLowerCase()}`)
           );
           if (!missing.length) {
             runtime.lastUserEditAt = 0;
+            resetStallTrackingState(true);
+            markPromptDispatched(draft);
             return;
           }
           e.preventDefault();
@@ -1020,16 +1147,25 @@
         if (!sendBtn || !e.target) return;
         if (e.target !== sendBtn && !sendBtn.contains(e.target)) return;
 
-        const activeTools = getActiveMountToolNames();
-        if (!activeTools.length) return;
         const editor = findEditor();
-        if (!editor) return;
-        const draft = (editor.innerText || "").trim();
-        if (!draft) return;
+        const draft = editor ? (editor.innerText || "").trim() : "";
+        const activeTools = getActiveMountToolNames();
+        if (!activeTools.length) {
+          if (draft) {
+            resetStallTrackingState(true);
+            markPromptDispatched(draft);
+          }
+          return;
+        }
+        if (!editor || !draft) return;
         const missing = activeTools.filter(
           (t) => !draft.toLowerCase().includes(`@${t.toLowerCase()}`)
         );
-        if (!missing.length) return;
+        if (!missing.length) {
+          resetStallTrackingState(true);
+          markPromptDispatched(draft);
+          return;
+        }
 
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -1081,11 +1217,18 @@
     );
   }
 
+  function hasVisibleRescueBanner() {
+    return Boolean(runtime.phase === "DEADLOCKED" && !runtime.rescueBannerDismissed);
+  }
+
   function positionMountBar() {
     if (!mountBarRefs || !mountBarRefs.host) return;
     const shouldShow =
       !runtime.isAnalyzerTab &&
-      (config.autoMountToolsEnabled || hasVisibleInlineOptions());
+      (config.autoMountToolsEnabled ||
+        hasVisibleInlineOptions() ||
+        hasVisibleRescueBanner() ||
+        runtime.dotsWaitingSec >= 12);
     if (!shouldShow) {
       mountBarRefs.host.style.display = "none";
       return;
@@ -1131,6 +1274,18 @@
       autoMountToolsList: config.autoMountToolsList
     });
     renderMountBar();
+  }
+
+  function renderRescueBanner() {
+    if (!mountBarRefs || !mountBarRefs.rescueBanner) return;
+    if (!hasVisibleRescueBanner()) {
+      mountBarRefs.rescueBanner.style.display = "none";
+      return;
+    }
+    mountBarRefs.rescueBanner.style.display = "flex";
+    mountBarRefs.rescueDetail.textContent =
+      runtime.deadlockReason ||
+      "检测到会话持续停留在加载点点点 (...) 且刷新仍无法推进，建议一键换新会话自动续接上下文。";
   }
 
   function renderInlineOptionsTray() {
@@ -1198,9 +1353,15 @@
   function renderMountBar() {
     if (!mountBarRefs) return;
     positionMountBar();
+    renderRescueBanner();
     renderInlineOptionsTray();
 
-    mountBarRefs.barRow.style.display = config.autoMountToolsEnabled ? "flex" : "none";
+    const showBarRow =
+      config.autoMountToolsEnabled ||
+      runtime.dotsWaitingSec >= 12 ||
+      runtime.phase === "STUCK_DOTS" ||
+      runtime.phase === "RECOVERING";
+    mountBarRefs.barRow.style.display = showBarRow ? "flex" : "none";
 
     const tools = normalizeMountTools(config.mountTools, config.autoMountToolsList);
     const chipsWrap = mountBarRefs.chipsWrap;
@@ -1280,6 +1441,15 @@
       mountBarRefs.analyzeNowBtn.textContent = "🔍 分析选项";
       mountBarRefs.analyzeNowBtn.disabled = false;
     }
+
+    const showQuickUnstick =
+      runtime.dotsWaitingSec >= 12 ||
+      runtime.phase === "STUCK_DOTS" ||
+      runtime.phase === "RECOVERING";
+    mountBarRefs.quickUnstickBtn.style.display = showQuickUnstick
+      ? "inline-flex"
+      : "none";
+    mountBarRefs.quickUnstickBtn.disabled = runtime.isHandlingStallLock;
   }
 
   function mountFloatingAtBar() {
@@ -1295,6 +1465,41 @@
     style.textContent = `
       :host { all: initial; font-family: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif; }
       .stack { display: flex; flex-direction: column; gap: 6px; width: 100%; }
+
+      /* 死锁救援横幅：刷新仍卡在点点点时一键无损换新会话续接 */
+      .rescue-banner {
+        display: none;
+        flex-direction: column;
+        gap: 7px;
+        padding: 9px 11px;
+        background: rgba(69, 10, 10, 0.95);
+        backdrop-filter: blur(14px);
+        border: 1px solid rgba(248, 113, 113, 0.72);
+        border-radius: 13px;
+        box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
+        color: #fee2e2;
+      }
+      .rescue-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+      .rescue-title { font-size: 12px; font-weight: 800; color: #fecaca; }
+      .rescue-detail { font-size: 11px; color: #fca5a5; line-height: 1.4; }
+      .rescue-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+      .rescue-btn {
+        padding: 4px 10px;
+        border-radius: 8px;
+        border: 1px solid rgba(252, 165, 165, 0.45);
+        background: rgba(127, 29, 29, 0.7);
+        color: #fee2e2;
+        font-size: 11.5px;
+        font-weight: 700;
+        cursor: pointer;
+      }
+      .rescue-btn:hover { background: rgba(153, 27, 27, 0.95); color: #fff; }
+      .rescue-btn.primary {
+        background: #dc2626;
+        border-color: #f87171;
+        color: #fff;
+      }
+      .rescue-btn.primary:hover { background: #b91c1c; }
 
       /* 内联可选回答托盘（自动填充在对话框上方，点击填入下方聊天框） */
       .options-tray {
@@ -1510,11 +1715,87 @@
       .ctrl-pill:hover { color: #f8fafc; background: rgba(51, 65, 85, 0.85); }
       .ctrl-pill.on { background: rgba(15, 118, 110, 0.35); border-color: #14b8a6; color: #ccfbf1; }
       .ctrl-pill.on-blue { background: rgba(37, 99, 235, 0.32); border-color: #60a5fa; color: #dbeafe; }
+      .ctrl-pill.warn { background: rgba(234, 88, 12, 0.34); border-color: #fb923c; color: #ffedd5; display: none; align-items: center; }
+      .ctrl-pill.warn:hover { background: rgba(234, 88, 12, 0.58); color: #fff; }
       .ctrl-pill:disabled { opacity: 0.6; cursor: wait; }
       .status-txt { font-size: 11px; color: #93c5fd; margin-left: auto; white-space: nowrap; }
     `;
 
-    // 上层：Hydrogen 可选回答内联托盘
+    // 最上层：死锁自愈救援横幅
+    const rescueDetail = h("div", { className: "rescue-detail" }, "");
+    const rescueBanner = h(
+      "div",
+      { className: "rescue-banner" },
+      h(
+        "div",
+        { className: "rescue-top" },
+        h("div", { className: "rescue-title" }, "🚑 检测到 Gemini 会话后端卡死（刷新仍停留在点点点）"),
+        h(
+          "button",
+          {
+            type: "button",
+            className: "tray-btn",
+            title: "收起提示并解除死锁标记",
+            onClick: () => {
+              runtime.rescueBannerDismissed = true;
+              resetStallTrackingState(true);
+              setPhase("IDLE", "守护就绪");
+              renderMountBar();
+            }
+          },
+          "× 解除"
+        )
+      ),
+      rescueDetail,
+      h(
+        "div",
+        { className: "rescue-actions" },
+        h(
+          "button",
+          {
+            type: "button",
+            className: "rescue-btn primary",
+            title: "自动提取最近有效上下文与最后一条提问，打开干净新会话并自动发送续接",
+            onClick: () => rescueToFreshNewSession(true)
+          },
+          "🚑 一键新会话自动续接"
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            className: "rescue-btn",
+            title: "尝试点击停止并在当前会话重新发送最后一条请求",
+            onClick: () =>
+              handleStuckOrError("用户手动触发停止重试", {
+                manualForce: true,
+                forceStage1: true
+              })
+          },
+          "🛑 停止并重发"
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            className: "rescue-btn",
+            title: "仅复制续接上下文到剪贴板，方便手动粘贴",
+            onClick: async () => {
+              const prompt = buildCurrentRescuePrompt();
+              try {
+                await navigator.clipboard.writeText(prompt);
+                updateMountBarStatus("✓ 续接上下文已复制到剪贴板", "#4ade80");
+              } catch (_) {
+                updateMountBarStatus("复制失败，请直接点一键新会话续接", "#fbbf24");
+              }
+            }
+          },
+          "📋 复制续接内容"
+        )
+      )
+    );
+
+    // 中层：Hydrogen 可选回答内联托盘
     const optionsSummary = h("div", { className: "tray-summary" }, "");
     const optionsList = h("div", { className: "opt-grid" });
     const optionsTray = h(
@@ -1683,6 +1964,21 @@
       "🔍 分析选项"
     );
 
+    const quickUnstickBtn = h(
+      "button",
+      {
+        type: "button",
+        className: "ctrl-pill warn",
+        title: "立即停止卡顿生成并重试/解卡",
+        onClick: () =>
+          handleStuckOrError("用户点击立即解卡", {
+            manualForce: true,
+            forceStage1: true
+          })
+      },
+      "🛠️ 立即解卡"
+    );
+
     const statusText = h("span", { className: "status-txt" }, "");
 
     const barRow = h(
@@ -1696,10 +1992,11 @@
       autoContBtn,
       optModeBtn,
       analyzeNowBtn,
+      quickUnstickBtn,
       statusText
     );
 
-    const stack = h("div", { className: "stack" }, optionsTray, barRow);
+    const stack = h("div", { className: "stack" }, rescueBanner, optionsTray, barRow);
 
     shadow.appendChild(style);
     shadow.appendChild(stack);
@@ -1707,6 +2004,8 @@
 
     mountBarRefs = {
       host,
+      rescueBanner,
+      rescueDetail,
       optionsTray,
       optionsSummary,
       optionsList,
@@ -1718,6 +2017,7 @@
       autoContBtn,
       optModeBtn,
       analyzeNowBtn,
+      quickUnstickBtn,
       statusText
     };
 
@@ -2554,7 +2854,7 @@
     mountAnalyzerBanner();
   }
 
-  // ==================== 7. 保活、上下文压缩检测与精简状态胶囊 HUD ====================
+  // ==================== 7. 保活、防“点点点”卡死自愈引擎、上下文压缩检测与精简状态胶囊 HUD ====================
   function detectCompactionState() {
     const extraKw = activeRemoteRules.extraCompactionKeywords || [];
     for (const sel of selList("compaction")) {
@@ -2574,6 +2874,544 @@
       }
     }
     return { active: false, label: "" };
+  }
+
+  function hasVisibleSpinnerInLastModel() {
+    const models = queryModelElements();
+    const roots = models.length ? [models[models.length - 1]] : [document];
+    const spinnerSels = selList("spinners");
+    for (const root of roots) {
+      for (const sel of spinnerSels) {
+        let nodes;
+        try {
+          nodes = root.querySelectorAll(sel);
+        } catch (_) {
+          continue;
+        }
+        for (const el of nodes) {
+          if (!el || (el.closest && el.closest("#gemini-watcher-hud-host, #gw-mount-bar-host, #gw-option-modal-host"))) {
+            continue;
+          }
+          const st = window.getComputedStyle(el);
+          if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0) {
+            continue;
+          }
+          const rect = el.getBoundingClientRect();
+          if (rect && rect.width >= 4 && rect.height >= 4) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function findRetryButton() {
+    const models = queryModelElements();
+    const roots = models.length ? [models[models.length - 1], document] : [document];
+    for (const root of roots) {
+      for (const sel of selList("retryButton")) {
+        let nodes;
+        try {
+          nodes = root.querySelectorAll(sel);
+        } catch (_) {
+          continue;
+        }
+        for (const btn of nodes) {
+          if (btn.closest && btn.closest("#gemini-watcher-hud-host, #gw-mount-bar-host, #gw-option-modal-host")) {
+            continue;
+          }
+          if (isButtonActuallyVisible(btn, false)) return btn;
+        }
+      }
+    }
+    const labelRx = /^(?:重试|重試|重新生成|retry|try\s+again|regenerate)$/i;
+    for (const root of roots) {
+      const btns = root.querySelectorAll("button, [role='button']");
+      for (const btn of btns) {
+        if (btn.closest && btn.closest("#gemini-watcher-hud-host, #gw-mount-bar-host, #gw-option-modal-host")) {
+          continue;
+        }
+        if (!isButtonActuallyVisible(btn, false)) continue;
+        const lbl = extractCleanButtonLabel(btn);
+        if (lbl && labelRx.test(lbl)) return btn;
+      }
+    }
+    return null;
+  }
+
+  async function tryClickStopButton() {
+    const stopBtn = findStopButton(false);
+    if (!stopBtn) return false;
+    triggerRobustButtonClick(stopBtn);
+    const deadline = Date.now() + 2400;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 180));
+      if (!isStopButtonVisible(false)) return true;
+    }
+    return true;
+  }
+
+  function getLastUserPromptText() {
+    const users = queryUserElements();
+    if (users.length) {
+      const lastEl = users[users.length - 1];
+      const txt = (lastEl.innerText || lastEl.textContent || "").trim();
+      if (txt) return txt.slice(0, 2000);
+    }
+    return String(runtime.lastSentPrompt || "").trim().slice(0, 2000);
+  }
+
+  function extractRecentValidTurnsForRescue(maxTurns = 4) {
+    const users = queryUserElements();
+    const models = queryModelElements();
+    const turns = [];
+    const maxPairs = Math.max(users.length, models.length);
+
+    for (let i = 0; i < maxPairs; i++) {
+      if (users[i]) {
+        const uTxt = (users[i].innerText || users[i].textContent || "").trim();
+        // 跳过最后一条待续接的用户提问，避免与 stuckUserPrompt 重复
+        if (uTxt && i < users.length - 1) {
+          turns.push({ role: "user", text: uTxt });
+        }
+      }
+      if (models[i]) {
+        const clone = models[i].cloneNode(true);
+        const thoughtSel = selList("thoughts").join(", ");
+        if (thoughtSel) {
+          clone.querySelectorAll(thoughtSel).forEach((n) => n.remove());
+        }
+        const mTxt = (clone.innerText || clone.textContent || "").trim();
+        if (
+          mTxt &&
+          !isEmptyOrDotsOnlyText(mTxt) &&
+          !isModelReplySystemError(mTxt, false)
+        ) {
+          turns.push({ role: "model", text: mTxt });
+        }
+      }
+    }
+    return turns.slice(-maxTurns);
+  }
+
+  function buildCurrentRescuePrompt() {
+    return buildDeadlockRescuePrompt({
+      convUrl: location.href,
+      recentTurns: extractRecentValidTurnsForRescue(4),
+      stuckUserPrompt: getLastUserPromptText(),
+      reason: runtime.deadlockReason || "原会话持续卡在加载点点点且刷新无法推进"
+    });
+  }
+
+  function computeProgressFingerprint(scoped) {
+    const full = String((scoped && scoped.full) || "");
+    const hasReal = Boolean(full && !isEmptyOrDotsOnlyText(full));
+    return `${runtime.modelTurns}:${hasReal ? full.length : 0}:${
+      hasReal ? full.slice(-32) : "DOTS"
+    }`;
+  }
+
+  function detectPageErrorBanner(scoped) {
+    if (runtime.phase === "COMPACTING" || Date.now() < runtime.compactionGraceUntil) {
+      return "";
+    }
+    const extraKw = activeRemoteRules.extraErrorBannerKeywords || [];
+    for (const sel of selList("errorBanner")) {
+      let nodes;
+      try {
+        nodes = document.querySelectorAll(sel);
+      } catch (_) {
+        continue;
+      }
+      for (const node of nodes) {
+        if (!node || node.offsetParent === null) continue;
+        if (node.closest && node.closest("#gemini-watcher-hud-host, #gw-mount-bar-host, #gw-option-modal-host")) {
+          continue;
+        }
+        const txt = (node.innerText || node.textContent || "").replace(/\s+/g, " ").trim();
+        if (isErrorBannerText(txt, extraKw)) return txt.slice(0, 120);
+      }
+    }
+    if (scoped && scoped.full) {
+      const hasRetry = Boolean(findRetryButton());
+      if (isModelReplySystemError(scoped.full, hasRetry, extraKw)) {
+        return scoped.full.replace(/\s+/g, " ").trim().slice(0, 120);
+      }
+    }
+    return "";
+  }
+
+  function detectStuckDotsState(scoped) {
+    const full = String((scoped && scoped.full) || "");
+    const lastModelHasRealText = Boolean(
+      runtime.modelTurns > 0 && full && !isEmptyOrDotsOnlyText(full)
+    );
+    const stopVis = isStopButtonVisible(false);
+    const spinnerVis = hasVisibleSpinnerInLastModel();
+    const thoughtsActive =
+      runtime.lastThoughtsAt > 0 && Date.now() - runtime.lastThoughtsAt < 35000;
+    const isActiveThinkingOrTool = thoughtsActive || (spinnerVis && lastModelHasRealText);
+
+    if (runtime.userTurns > runtime.modelTurns) {
+      return {
+        isStuckDots: true,
+        isStreamingFrozen: false,
+        isActiveThinkingOrTool,
+        reason: "已发送消息但长期停留在加载点点点 / 无模型响应"
+      };
+    }
+
+    if (
+      runtime.modelTurns > 0 &&
+      !lastModelHasRealText &&
+      (stopVis ||
+        spinnerVis ||
+        runtime.upstreamState === "STREAMING" ||
+        runtime.awaitingReplyForTurn ||
+        runtime.userTurns >= runtime.modelTurns)
+    ) {
+      return {
+        isStuckDots: true,
+        isStreamingFrozen: false,
+        isActiveThinkingOrTool,
+        reason: "回复节点持续停留在点点点 (...)，无实际正文输出"
+      };
+    }
+
+    const isStreamingFrozen = Boolean(
+      lastModelHasRealText && (stopVis || runtime.upstreamState === "STREAMING")
+    );
+    return {
+      isStuckDots: false,
+      isStreamingFrozen,
+      isActiveThinkingOrTool,
+      reason: isStreamingFrozen ? "流式输出中途停滞" : ""
+    };
+  }
+
+  async function rescueToFreshNewSession(autoSend = true) {
+    const rescuePrompt = buildCurrentRescuePrompt();
+    try {
+      await navigator.clipboard.writeText(rescuePrompt);
+    } catch (_) {}
+
+    updateMountBarStatus("🚑 正在开启全新干净会话并自动续接上下文...", "#fbbf24");
+    addLog("ok", "触发死锁救援：开启全新干净会话续接");
+
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: "RESCUE_TO_NEW_SESSION",
+        rescuePrompt,
+        autoSend: autoSend !== false,
+        sourceUrl: location.href
+      });
+      if (res && res.ok) {
+        updateMountBarStatus("✓ 已开启新会话并自动带入续接上下文", "#4ade80");
+        return { ok: true, tabId: res.tabId };
+      }
+      updateMountBarStatus(
+        "开启新会话失败（续接文本已复制到剪贴板）",
+        "#f87171"
+      );
+      return { ok: false, error: (res && res.error) || "unknown error" };
+    } catch (err) {
+      updateMountBarStatus(
+        "开启新会话异常（续接文本已复制到剪贴板）",
+        "#f87171"
+      );
+      return { ok: false, error: String(err && err.message ? err.message : err) };
+    }
+  }
+
+  function enterDeadlockState(reason) {
+    runtime.deadlockReason =
+      String(reason || "").trim() ||
+      "会话持续卡在点点点 (...)，原地重试与刷新后仍无法推进";
+    runtime.rescueBannerDismissed = false;
+    runtime.dotsWaitingSec = 0;
+    setPhase("DEADLOCKED", runtime.deadlockReason);
+    addLog("error", `🛑 触发死锁熔断: ${runtime.deadlockReason}`);
+    updateMountBarStatus("🛑 已熔断停刷，请点上方一键新会话续接", "#f87171");
+    renderMountBar();
+
+    chrome.runtime.sendMessage({
+      type: "NOTIFY_EVENT",
+      priority: 2,
+      forceNotify: true,
+      title: "🚑 Gemini 会话疑似卡死（刷新仍停留在点点点）",
+      message: `${runtime.deadlockReason}\n已停止无效刷新，请点击输入框上方「一键新会话自动续接」。`
+    });
+
+    if (config.autoMigrateOnDeadlock === true && !runtime.hasAutoMigrated) {
+      runtime.hasAutoMigrated = true;
+      setTimeout(() => {
+        if (runtime.phase === "DEADLOCKED") {
+          rescueToFreshNewSession(true);
+        }
+      }, 1600);
+    }
+  }
+
+  /**
+   * 三级防卡死自愈引擎：
+   * Stage 1：停止当前卡顿生成 + 原地点击「重试」或重新发送最后一条请求
+   * Stage 2：记录进度指纹并执行网络探测安全刷新（携带恢复快照）
+   * Stage 3：零进展次数达到上限 / 刷新仍卡死 -> 死锁熔断，弹出救援横幅一键开启干净新会话续接
+   */
+  async function handleStuckOrError(reason, opts = {}) {
+    if (runtime.isAnalyzerTab) return { ok: false, skipped: "analyzer" };
+    if (runtime.isHandlingStallLock || runtime.isSendingLock) {
+      return { ok: false, skipped: "locked" };
+    }
+
+    const manualForce = Boolean(opts.manualForce);
+    if (!manualForce) {
+      if (runtime.phase === "COMPACTING" || Date.now() < runtime.compactionGraceUntil) {
+        return { ok: false, skipped: "compacting" };
+      }
+      if (
+        runtime.phase === "WAIT_APPROVAL" ||
+        runtime.phase === "OPT_PICK" ||
+        runtime.phase === "ANALYZING" ||
+        runtime.phase === "DEADLOCKED"
+      ) {
+        return { ok: false, skipped: `protected_${runtime.phase}` };
+      }
+      if (Date.now() - runtime.lastStallHandledAt < 6000) {
+        return { ok: false, skipped: "debounce" };
+      }
+    }
+
+    runtime.isHandlingStallLock = true;
+    runtime.lastStallHandledAt = Date.now();
+    renderMountBar();
+
+    try {
+      const scoped = scanConversationContext(true);
+      const fp = computeProgressFingerprint(scoped);
+      const maxStrikes = Math.max(1, Number(config.maxDeadlockStrikes) || 2);
+
+      // ===== Stage 1: 原地停止并重试 / 重发 =====
+      if (opts.forceStage1 || runtime.localRetryCount < 1) {
+        runtime.localRetryCount += 1;
+        runtime.lastStallProgressFp = fp;
+        setPhase("RECOVERING", "正在停止卡顿并尝试原地重试...");
+        updateMountBarStatus("🛠️ 检测到点点点卡顿，正在停止并原地重试...", "#fb923c");
+        addLog("warn", `Stage 1 原地解卡: ${reason}`);
+
+        if (isStopButtonVisible(false)) {
+          await tryClickStopButton();
+          await new Promise((r) => setTimeout(r, 1600));
+        }
+
+        // 若停止瞬间模型刚好刷出了真实正文，则无需重试
+        const afterStop = scanConversationContext(true);
+        if (
+          !opts.forceStage1 &&
+          afterStop.full &&
+          !isEmptyOrDotsOnlyText(afterStop.full) &&
+          !isModelReplySystemError(afterStop.full, Boolean(findRetryButton()))
+        ) {
+          resetStallTrackingState(true);
+          setPhase("IDLE", "停止后已恢复正文");
+          updateMountBarStatus("✓ 检测到正文已恢复", "#4ade80");
+          scheduleTurnEvaluation(1500);
+          return { ok: true, stage: 1, recovered: true };
+        }
+
+        const retryBtn = findRetryButton();
+        if (retryBtn) {
+          triggerRobustButtonClick(retryBtn);
+          runtime.lastProgressAt = Date.now();
+          runtime.awaitingReplyForTurn = true;
+          runtime.dotsWaitingSec = 0;
+          setPhase("STREAMING", "已点击原地重试，等待首字输出...");
+          updateMountBarStatus("🔄 已触发原地「重试」，等待首字输出...", "#fbbf24");
+          addLog("ok", "Stage 1 已点击 Gemini 重试按钮");
+          return { ok: true, stage: 1, method: "retry_button" };
+        }
+
+        const lastPrompt = getLastUserPromptText();
+        if (lastPrompt) {
+          const sent = await injectAndSendPrompt(lastPrompt, "防卡死重发");
+          if (sent) {
+            updateMountBarStatus("🔄 已重新发送最后一条请求，等待回复...", "#fbbf24");
+            addLog("ok", "Stage 1 已重新发送最后一条用户请求");
+            return { ok: true, stage: 1, method: "resend_prompt" };
+          }
+        }
+      }
+
+      // ===== Stage 2: 进度指纹比对 + 死锁判定 + 安全刷新 =====
+      if (fp === runtime.lastStallProgressFp || opts.fromPostReload) {
+        runtime.deadlockStrikes += 1;
+      } else {
+        runtime.lastStallProgressFp = fp;
+        runtime.deadlockStrikes = Math.max(runtime.deadlockStrikes, 1);
+      }
+
+      if (
+        runtime.deadlockStrikes >= maxStrikes ||
+        runtime.reloadCount >= Number(config.maxReloads || 4)
+      ) {
+        enterDeadlockState(
+          `${reason}（连续 ${runtime.deadlockStrikes} 轮零进展，原地重试与刷新均无法推进）`
+        );
+        return { ok: true, stage: 3, deadlocked: true };
+      }
+
+      if (config.autoReloadOnStall && runtime.convId) {
+        if (Date.now() - runtime.lastReloadRequestedAt < 15000) {
+          return { ok: false, skipped: "reload_recent" };
+        }
+        runtime.lastReloadRequestedAt = Date.now();
+        setPhase("RECOVERING", "原地重试无效，正在执行安全刷新...");
+        updateMountBarStatus("🔄 原地重试无进展，正在网络探测并安全刷新...", "#fb923c");
+        addLog("warn", `Stage 2 请求安全刷新 (strikes=${runtime.deadlockStrikes})`);
+
+        const res = await chrome.runtime.sendMessage({
+          type: "REQUEST_SAFE_RELOAD",
+          reason,
+          snapshot: {
+            convId: runtime.convId,
+            reloadCount: runtime.reloadCount,
+            deadlockStrikes: runtime.deadlockStrikes,
+            preReloadProgressFp: fp,
+            lastUserPrompt: getLastUserPromptText(),
+            preReloadUserCount: runtime.userTurns,
+            preReloadModelCount: runtime.modelTurns
+          }
+        });
+        if (res && res.ok) {
+          return { ok: true, stage: 2, deferred: Boolean(res.deferredForNetwork) };
+        }
+      }
+
+      // 未开启自动刷新，或尚在未保存的 /app 新页面，直接弹出救援横幅
+      enterDeadlockState(`${reason}（当前会话无法通过原地重试恢复）`);
+      return { ok: true, stage: 3, deadlocked: true };
+    } catch (err) {
+      addLog("error", `解卡流程异常: ${String(err && err.message ? err.message : err)}`);
+      return { ok: false, error: String(err) };
+    } finally {
+      runtime.isHandlingStallLock = false;
+      renderMountBar();
+    }
+  }
+
+  async function attemptPostReloadRecovery() {
+    if (runtime.isAnalyzerTab) return;
+    const keys = [];
+    if (runtime.tabId) keys.push(`gw_recovery_tab_${runtime.tabId}`);
+    const curConvId = extractConversationId();
+    if (curConvId) keys.push(`gw_recovery_conv_${curConvId}`);
+    if (!keys.length) return;
+
+    let data = {};
+    try {
+      data = await chrome.storage.local.get(keys);
+    } catch (_) {
+      return;
+    }
+
+    const record =
+      (runtime.tabId && data[`gw_recovery_tab_${runtime.tabId}`]) ||
+      (curConvId && data[`gw_recovery_conv_${curConvId}`]) ||
+      null;
+    if (!record || !record.timestamp || Date.now() - record.timestamp > 180000) {
+      return;
+    }
+
+    try {
+      await chrome.storage.local.remove(keys);
+    } catch (_) {}
+
+    runtime.reloadCount = Number(record.reloadCount) || 1;
+    runtime.deadlockStrikes = Number(record.deadlockStrikes) || 1;
+    runtime.lastStallProgressFp = String(record.preReloadProgressFp || "");
+    if (record.lastUserPrompt) runtime.lastSentPrompt = record.lastUserPrompt;
+
+    setPhase("RECOVERING", "页面已刷新，正在等待对话加载并核验...");
+    updateMountBarStatus("🔄 刷新完成，正在检查会话是否恢复...", "#fbbf24");
+
+    // 等待 Gemini SPA 水合历史对话（最长 16 秒）
+    const hydrateDeadline = Date.now() + 16000;
+    while (Date.now() < hydrateDeadline) {
+      await new Promise((r) => setTimeout(r, 600));
+      if (queryUserElements().length > 0 || queryModelElements().length > 0) {
+        break;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 2400));
+
+    const scoped = scanConversationContext(true);
+    const stuck = detectStuckDotsState(scoped);
+    const hasRealReply = Boolean(
+      scoped.full &&
+        !isEmptyOrDotsOnlyText(scoped.full) &&
+        !isModelReplySystemError(scoped.full, Boolean(findRetryButton()))
+    );
+
+    if (
+      !stuck.isStuckDots &&
+      hasRealReply &&
+      runtime.modelTurns >= Math.max(1, Number(record.preReloadUserCount) || 1)
+    ) {
+      resetStallTrackingState(true);
+      setPhase("IDLE", "刷新后已恢复正常输出");
+      updateMountBarStatus("✓ 刷新后对话已恢复正常！", "#4ade80");
+      addLog("ok", "刷新后核验成功：回复已恢复正常");
+      scheduleTurnEvaluation(1800);
+      return;
+    }
+
+    // 刷新之后仍然卡在点点点 / 无回复 -> 直接触发死锁熔断，避免无限刷新死循环
+    addLog("warn", "刷新后会话仍停留在点点点/无输出，判定为后端会话死锁");
+    enterDeadlockState("页面安全刷新后依然卡在点点点 (...)，原会话后端疑似死锁，建议一键换新会话自动续接");
+  }
+
+  async function consumePendingRescueIfAny() {
+    if (runtime.isAnalyzerTab) return false;
+    let stored;
+    try {
+      stored = await chrome.storage.local.get("gw_pending_rescue");
+    } catch (_) {
+      return false;
+    }
+    const pending = stored && stored.gw_pending_rescue;
+    if (!pending || !pending.rescuePrompt) return false;
+    if (Date.now() - (pending.createdAt || 0) > 120000) {
+      chrome.storage.local.remove("gw_pending_rescue").catch(() => {});
+      return false;
+    }
+    if (pending.targetTabId && runtime.tabId && pending.targetTabId !== runtime.tabId) {
+      return false;
+    }
+
+    try {
+      await chrome.storage.local.remove("gw_pending_rescue");
+    } catch (_) {}
+
+    updateMountBarStatus("🚑 正在全新会话中自动填入并续接原会话上下文...", "#fbbf24");
+
+    const editorDeadline = Date.now() + 20000;
+    let editor = findEditor();
+    while (!editor && Date.now() < editorDeadline) {
+      await new Promise((r) => setTimeout(r, 450));
+      editor = findEditor();
+    }
+    if (!editor) {
+      updateMountBarStatus("未检测到新会话输入框（续接文本已在剪贴板）", "#f87171");
+      return false;
+    }
+
+    await new Promise((r) => setTimeout(r, 600));
+    if (pending.autoSend !== false) {
+      await injectAndSendPrompt(pending.rescuePrompt, "新会话自动续接");
+    } else {
+      await writePromptWithOptionalMount(editor, pending.rescuePrompt, false);
+      updateMountBarStatus("✓ 已填入续接上下文，请检查后回车发送", "#4ade80");
+    }
+    return true;
   }
 
   function acquireWebLock() {
@@ -2657,6 +3495,10 @@
       autoContinueEnabled: Boolean(config.autoContinueEnabled),
       optionAnalyzerEnabled: Boolean(config.optionAnalyzerEnabled),
       activeMountToolsCount: getActiveMountToolNames().length,
+      reloadCount: runtime.reloadCount,
+      deadlockStrikes: runtime.deadlockStrikes,
+      deadlockReason: runtime.deadlockReason,
+      dotsWaitingSec: runtime.dotsWaitingSec,
       convId: runtime.convId,
       userCount: runtime.userTurns,
       modelCount: runtime.modelTurns,
@@ -2846,6 +3688,9 @@
     const phase = isBlocked ? "BLOCKED" : runtime.phase;
     const colorMap = {
       BLOCKED: "#dc2626",
+      DEADLOCKED: "#dc2626",
+      STUCK_DOTS: "#ea580c",
+      RECOVERING: "#f97316",
       STREAMING: "#d97706",
       THINKING: "#0891b2",
       COMPACTING: "#7c3aed",
@@ -2896,13 +3741,19 @@
         runtime.upstreamStartAt = Date.now();
         runtime.upstreamLastChunkAt = Date.now();
         runtime.lastActivityAt = Date.now();
+        if (runtime.phase !== "RECOVERING") {
+          runtime.lastProgressAt = Date.now();
+        }
+        runtime.awaitingReplyForTurn = true;
         clearSilenceTimer();
         if (!runtime.isAnalyzerTab) {
           runtime.lastAnalyzedResult = null;
           optionsTrayDismissed = false;
           closeOptionModal();
           renderMountBar();
-          setPhase("STREAMING", "模型正在生成...");
+          if (runtime.phase !== "RECOVERING") {
+            setPhase("STREAMING", "模型正在生成...");
+          }
         }
         break;
 
@@ -2910,7 +3761,10 @@
         runtime.upstreamState = "STREAMING";
         runtime.upstreamLastChunkAt = Date.now();
         runtime.upstreamBytes = data.totalBytes || runtime.upstreamBytes;
-        if ((data.deltaBytes || 0) > 0) runtime.lastActivityAt = Date.now();
+        if ((data.deltaBytes || 0) > 0) {
+          runtime.lastActivityAt = Date.now();
+          runtime.lastProgressAt = Date.now();
+        }
         clearSilenceTimer();
         break;
 
@@ -2927,6 +3781,9 @@
       case "UPSTREAM_ERROR":
         if (data.isChatStream !== false) {
           runtime.upstreamState = "ERROR";
+          if (!runtime.isAnalyzerTab) {
+            addLog("warn", `上游流异常 (${data.status || data.error || "ERR"})`);
+          }
         }
         break;
 
@@ -2968,7 +3825,13 @@
         if (runtime.isAnalyzerTab) return;
         positionMountBar();
         if (isStopButtonVisible()) {
-          if (runtime.phase !== "STREAMING" && runtime.phase !== "COMPACTING") {
+          if (
+            runtime.phase !== "STREAMING" &&
+            runtime.phase !== "COMPACTING" &&
+            runtime.phase !== "STUCK_DOTS" &&
+            runtime.phase !== "RECOVERING" &&
+            runtime.phase !== "DEADLOCKED"
+          ) {
             setPhase("STREAMING", "模型输出中...");
           }
           scheduleTurnEvaluation();
@@ -2997,7 +3860,7 @@
       }
       tickCounter += 1;
       if (!runtime.isAnalyzerTab) {
-        scanConversationContext(false);
+        const scoped = scanConversationContext(false);
         positionMountBar();
         if (config.autoApproveTools || runtime.blockedApprovalKeyword) {
           tryPerformFastAutoApproval();
@@ -3007,11 +3870,73 @@
         if (compact.active) {
           runtime.execSubstate = "COMPACTING";
           runtime.compactionGraceUntil = Date.now() + 10000;
+          runtime.lastProgressAt = Date.now();
+          runtime.dotsWaitingSec = 0;
           setPhase("COMPACTING", `上下文压缩中 (${compact.label})`);
         } else if (runtime.phase === "COMPACTING") {
           runtime.execSubstate = "NONE";
           setPhase("IDLE", "上下文压缩完成");
           scheduleTurnEvaluation(2500);
+        } else if (
+          !runtime.isHandlingStallLock &&
+          !runtime.isSendingLock &&
+          runtime.phase !== "DEADLOCKED" &&
+          runtime.phase !== "WAIT_APPROVAL" &&
+          runtime.phase !== "OPT_PICK" &&
+          runtime.phase !== "ANALYZING" &&
+          Date.now() >= runtime.compactionGraceUntil
+        ) {
+          // 1. 系统报错横幅或模型报错卡片 -> 立即进入三级解卡流程
+          const errBanner = detectPageErrorBanner(scoped);
+          if (errBanner) {
+            handleStuckOrError(`检测到页面报错: ${errBanner}`, {});
+          } else {
+            // 2. 防“点点点 (...)”无正文输出 & 流式冻结看门狗
+            const stuck = detectStuckDotsState(scoped);
+            const elapsedSec = Math.max(
+              0,
+              Math.floor((Date.now() - runtime.lastProgressAt) / 1000)
+            );
+
+            if (stuck.isStuckDots) {
+              const limitSec = stuck.isActiveThinkingOrTool
+                ? Math.max(60, Number(config.toolStalledSec) || 360)
+                : Math.max(15, Number(config.dotsStalledSec) || 45);
+              runtime.dotsWaitingSec = elapsedSec;
+
+              if (elapsedSec >= limitSec) {
+                handleStuckOrError(
+                  `${stuck.reason}（已卡顿 ${elapsedSec}s 无正文输出）`,
+                  {}
+                );
+              } else if (elapsedSec >= 12 && !stuck.isActiveThinkingOrTool) {
+                if (runtime.phase !== "STUCK_DOTS" && runtime.phase !== "RECOVERING") {
+                  setPhase("STUCK_DOTS", `点点点无输出 ${elapsedSec}/${limitSec}s`);
+                }
+                updateMountBarStatus(
+                  `⏳ 点点点无输出 ${elapsedSec}/${limitSec}s（超时自动解卡）`,
+                  "#fb923c"
+                );
+                renderMountBar();
+              }
+            } else if (stuck.isStreamingFrozen) {
+              const limitSec = stuck.isActiveThinkingOrTool
+                ? Math.max(60, Number(config.toolStalledSec) || 360)
+                : Math.max(30, Number(config.stalledSec) || 90);
+              runtime.dotsWaitingSec = 0;
+              if (elapsedSec >= limitSec) {
+                handleStuckOrError(`生成流中途冻结（已停滞 ${elapsedSec}s）`, {});
+              }
+            } else {
+              if (runtime.dotsWaitingSec > 0 || runtime.phase === "STUCK_DOTS") {
+                runtime.dotsWaitingSec = 0;
+                if (runtime.phase === "STUCK_DOTS") {
+                  setPhase("IDLE", "守护就绪");
+                }
+                renderMountBar();
+              }
+            }
+          }
         }
 
         // 过期 STREAMING 校准
@@ -3060,20 +3985,27 @@
         }
       } catch (_) {}
 
-      // 首次加载时记住当前已存在的最新回复签名，避免刚打开旧对话就误弹历史选项
+      // 首次加载时仅当最新回复为完整真实正文时才锁定签名，若一打开就卡在点点点则允许自愈
       const initialScoped = scanConversationContext(true);
-      if (initialScoped.full) {
+      if (initialScoped.full && !isEmptyOrDotsOnlyText(initialScoped.full)) {
         runtime.lastProcessedModelSig = hashSignature(
           runtime.modelTurns,
           initialScoped.full
         );
       }
+      runtime.lastProgressAt = Date.now();
 
       mountFloatingAtBar();
       mountHud();
       renderMountBar();
       renderHud();
       if (config.audioKeepAlive) ensureSilentAudioKeepAlive();
+
+      // 优先检查是否有待续接的死锁救援任务，其次检查是否为安全刷新后的恢复
+      const rescued = await consumePendingRescueIfAny();
+      if (!rescued) {
+        await attemptPostReloadRecovery();
+      }
     });
 
     chrome.storage.onChanged.addListener((changes) => {
@@ -3117,6 +4049,21 @@
       if (msg.action === "ANALYZE_NOW") {
         triggerOptionAnalysisForLatestReply(true).then(() =>
           sendResponse({ ok: true })
+        );
+        return true;
+      }
+
+      if (msg.action === "UNSTICK_NOW") {
+        handleStuckOrError("用户从控制台触发立即停止重试解卡", {
+          manualForce: true,
+          forceStage1: true
+        }).then((res) => sendResponse(res));
+        return true;
+      }
+
+      if (msg.action === "RESCUE_NEW_SESSION") {
+        rescueToFreshNewSession(msg.autoSend !== false).then((res) =>
+          sendResponse(res)
         );
         return true;
       }

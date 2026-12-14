@@ -1,11 +1,11 @@
 /**
- * GeminiWatcher v2.2.0 Shared Core Logic
- * - 默认使用 Hydrogen 模型在独立会话中分析回复选项
- * - 超强健 JSON 扫描解析器（平衡括号扫描 + 代码块提取 + 尾随逗号/弯引号修复 + 多字段名兼容）
+ * GeminiWatcher v2.3.0 Shared Core Logic
+ * - 防“点点点 (...)”卡死自愈：空/占位文本识别 + 三级解卡阶梯 + 死锁新会话自动续接提示词构造
+ * - 默认使用 Hydrogen 模型在独立会话中分析回复选项 + 超强健 JSON 扫描解析器
  * - @挂载开关列表管理 + 识别要求「继续」自动推进 + 工具审批与黑名单 + 云端规则热同步
  */
 (() => {
-  const EXTENSION_VERSION = "2.2.0";
+  const EXTENSION_VERSION = "2.3.0";
 
   const GITHUB_DEFAULTS = {
     repo: "chunlan1995/GeminiWatcher",
@@ -92,6 +92,11 @@
         "mat-progress-spinner",
         "mat-progress-bar",
         '[role="progressbar"]',
+        ".response-container-loader",
+        ".loading-dots",
+        ".shimmer",
+        "bard-avatar[animating]",
+        "bard-avatar[is-animating]",
         ".tool-call-in-progress"
       ],
       retryButton: [
@@ -151,16 +156,19 @@
     autoApproveBlacklistEnabled: true,
     autoApproveBlacklist: DEFAULT_APPROVAL_BLACKLIST_GENERAL,
 
-    // 5. 稳定守护与防休眠
+    // 5. 稳定守护、卡死解卡与防休眠
     lockToSession: false,
     boundTabId: null,
     boundConvId: "",
     userTypingGuardEnabled: true,
     audioKeepAlive: true,
     autoReloadOnStall: true,
+    dotsStalledSec: 45,
     stalledSec: 90,
     toolStalledSec: 360,
     compactingStalledSec: 240,
+    maxDeadlockStrikes: 2,
+    autoMigrateOnDeadlock: false,
     reloadCooldownSec: 25,
     hardFreezeSec: 60,
     maxReloads: 4,
@@ -175,7 +183,8 @@
 
     enabled: true,
     migratedV210Simple: true,
-    migratedV220Hydrogen: true
+    migratedV220Hydrogen: true,
+    migratedV230AntiStuck: true
   };
 
   function parseCommaTerms(raw) {
@@ -277,6 +286,28 @@
       Object.assign(patch, {
         analyzerModelName: merged.analyzerModelName,
         migratedV220Hydrogen: true
+      });
+    }
+
+    if (!existing.migratedV230AntiStuck) {
+      merged.dotsStalledSec =
+        Number(existing.dotsStalledSec) >= 15
+          ? Number(existing.dotsStalledSec)
+          : DEFAULT_CONFIG.dotsStalledSec;
+      merged.maxDeadlockStrikes =
+        Number(existing.maxDeadlockStrikes) >= 1
+          ? Number(existing.maxDeadlockStrikes)
+          : DEFAULT_CONFIG.maxDeadlockStrikes;
+      merged.autoMigrateOnDeadlock =
+        typeof existing.autoMigrateOnDeadlock === "boolean"
+          ? existing.autoMigrateOnDeadlock
+          : false;
+      merged.migratedV230AntiStuck = true;
+      Object.assign(patch, {
+        dotsStalledSec: merged.dotsStalledSec,
+        maxDeadlockStrikes: merged.maxDeadlockStrikes,
+        autoMigrateOnDeadlock: merged.autoMigrateOnDeadlock,
+        migratedV230AntiStuck: true
       });
     }
 
@@ -846,6 +877,60 @@
     return false;
   }
 
+  /**
+   * 判定模型回复节点是否仅有空白、占位标签或“点点点”加载动画，没有真正正文产出
+   */
+  function isEmptyOrDotsOnlyText(rawText) {
+    const cleaned = String(rawText || "")
+      .replace(/[\u200B-\u200D\uFEFF]/g, "")
+      .replace(
+        /\b(?:gemini\s+said|show\s+thinking|hide\s+thinking|thinking|loading)\b/gi,
+        ""
+      )
+      .replace(/(?:gemini\s*说|显示思路|隐藏思路|正在思考|思考中|加载中)/gi, "")
+      .replace(/[\s.。…·•●○\-_~|]+/g, "")
+      .trim();
+    return cleaned.length < 3;
+  }
+
+  /**
+   * 当旧会话因后端死锁（持续“...”且刷新无效）无法继续时，构造供新干净会话直接承接的续接提示词
+   */
+  function buildDeadlockRescuePrompt({
+    convUrl = "",
+    recentTurns = [],
+    stuckUserPrompt = "",
+    reason = "原会话卡在加载点点点且刷新无效"
+  } = {}) {
+    const lines = [
+      `【会话卡死自动续接 · ${reason}】`,
+      convUrl ? `原卡死会话参考链接：${convUrl}` : "",
+      "请直接承接以下最近上下文继续处理我的最后一条请求（不要重复已经完成的部分）："
+    ];
+
+    if (Array.isArray(recentTurns) && recentTurns.length > 0) {
+      const historyParts = [];
+      for (const turn of recentTurns.slice(-4)) {
+        if (!turn || !turn.text) continue;
+        const role = turn.role === "user" ? "用户" : "助手";
+        historyParts.push(
+          `[${role}] ${String(turn.text).replace(/\s+/g, " ").trim().slice(0, 700)}`
+        );
+      }
+      if (historyParts.length) {
+        lines.push("最近有效对话摘要：\n" + historyParts.join("\n"));
+      }
+    }
+
+    if (stuckUserPrompt && String(stuckUserPrompt).trim()) {
+      lines.push(
+        `需要你立即接着回答的最后一条请求：\n${String(stuckUserPrompt).trim().slice(0, 1400)}`
+      );
+    }
+
+    return lines.filter(Boolean).join("\n\n");
+  }
+
   globalThis.GW_SHARED = {
     EXTENSION_VERSION,
     GITHUB_DEFAULTS,
@@ -871,6 +956,8 @@
     checkApprovalBlacklist,
     detectCompactionText,
     isErrorBannerText,
-    isModelReplySystemError
+    isModelReplySystemError,
+    isEmptyOrDotsOnlyText,
+    buildDeadlockRescuePrompt
   };
 })();

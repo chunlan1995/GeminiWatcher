@@ -1,7 +1,8 @@
 /**
- * GeminiWatcher v2.0.0 MAIN-World Upstream Telemetry Probe
- * 无侵入监听 Gemini 网页版上游流式接口 (StreamGenerate / batchexecute)，
- * 跟踪活跃并发流计数，避免后台杂项请求干扰主生成流状态判定。
+ * GeminiWatcher v2.3.0 MAIN-World Zero-Interference Upstream Telemetry Probe
+ * 无侵入监听 Gemini 网页版上游流式接口 (StreamGenerate / batchexecute)：
+ * - XHR 采用被动事件监听
+ * - Fetch 绝不调用 response.clone() 分流/消费响应体，彻底避免造成流背压或「点点点」卡死
  */
 (() => {
   if (window.__GEMINI_WATCHER_PROBE_INSTALLED__) return;
@@ -39,12 +40,10 @@
         },
         "*"
       );
-    } catch (_) {
-      // Ignore postMessage errors
-    }
+    } catch (_) {}
   }
 
-  // 1. 被动监听 XMLHttpRequest (Gemini Web 核心流式通道采用 XHR)
+  // 1. 被动监听 XMLHttpRequest
   const origOpen = XMLHttpRequest.prototype.open;
   const origSend = XMLHttpRequest.prototype.send;
 
@@ -71,8 +70,6 @@
           transport: "XHR",
           endpoint: "StreamGenerate"
         });
-      } else {
-        emit("RPC_PING", { reqId, transport: "XHR" });
       }
 
       const finishStream = (eventType, extra = {}) => {
@@ -91,19 +88,14 @@
 
       this.addEventListener("readystatechange", () => {
         if (this.readyState === 2 && isChatStream) {
-          emit("UPSTREAM_HEADERS", {
-            reqId,
-            status: this.status
-          });
+          emit("UPSTREAM_HEADERS", { reqId, status: this.status });
         }
       });
 
       this.addEventListener("progress", (e) => {
         if (!isChatStream) return;
         const now = Date.now();
-        if (!firstByteTs) {
-          firstByteTs = now;
-        }
+        if (!firstByteTs) firstByteTs = now;
         const loaded =
           typeof e.loaded === "number"
             ? e.loaded
@@ -155,7 +147,7 @@
     return origSend.apply(this, args);
   };
 
-  // 2. 被动监听 window.fetch (兼容新版 Streaming Fetch 通道)
+  // 2. 零侵入监听 window.fetch（绝不 clone/tee 流，避免对 Gemini Streaming Fetch 造成背压卡死）
   const origFetch = window.fetch;
   if (typeof origFetch === "function") {
     window.fetch = async function (...args) {
@@ -165,113 +157,45 @@
         url = typeof input === "string" ? input : (input && input.url) || "";
       } catch (_) {}
 
-      if (!isGeminiRpcUrl(url)) {
+      if (!isGeminiRpcUrl(url) || !isStreamGenerateUrl(url)) {
         return origFetch.apply(this, args);
       }
 
-      const isChatStream = isStreamGenerateUrl(url);
       const reqId = "fetch_" + Math.random().toString(36).slice(2, 9);
       const startTs = Date.now();
-
-      if (isChatStream) {
-        activeChatStreams.add(reqId);
-        emit("UPSTREAM_START", {
-          reqId,
-          transport: "FETCH",
-          endpoint: "StreamGenerate"
-        });
-      }
+      activeChatStreams.add(reqId);
+      emit("UPSTREAM_START", {
+        reqId,
+        transport: "FETCH",
+        endpoint: "StreamGenerate"
+      });
 
       try {
         const response = await origFetch.apply(this, args);
-        if (isChatStream) {
-          const firstByteTs = Date.now();
-          emit("UPSTREAM_HEADERS", {
+        const ttfbMs = Date.now() - startTs;
+        emit("UPSTREAM_HEADERS", {
+          reqId,
+          status: response.status,
+          ttfbMs
+        });
+        activeChatStreams.delete(reqId);
+        if (!response.ok) {
+          emit("UPSTREAM_ERROR", {
             reqId,
             status: response.status,
-            ttfbMs: firstByteTs - startTs
+            durationMs: ttfbMs,
+            isChatStream: true,
+            reason: `HTTP ${response.status}`
           });
-
-          if (!response.ok) {
-            activeChatStreams.delete(reqId);
-            emit("UPSTREAM_ERROR", {
-              reqId,
-              status: response.status,
-              durationMs: Date.now() - startTs,
-              totalBytes: 0,
-              isChatStream: true,
-              reason: `HTTP ${response.status}`
-            });
-            return response;
-          }
-
-          try {
-            const cloned = response.clone();
-            if (cloned.body && typeof cloned.body.getReader === "function") {
-              (async () => {
-                const reader = cloned.body.getReader();
-                let totalBytes = 0;
-                try {
-                  while (true) {
-                    const { done, value } = await reader.read();
-                    if (done) break;
-                    const len = value ? value.byteLength : 0;
-                    totalBytes += len;
-                    emit("UPSTREAM_CHUNK", {
-                      reqId,
-                      status: response.status,
-                      ttfbMs: firstByteTs - startTs,
-                      totalBytes,
-                      deltaBytes: len
-                    });
-                  }
-                  activeChatStreams.delete(reqId);
-                  emit("UPSTREAM_END", {
-                    reqId,
-                    status: response.status,
-                    durationMs: Date.now() - startTs,
-                    ttfbMs: firstByteTs - startTs,
-                    totalBytes
-                  });
-                } catch (streamErr) {
-                  activeChatStreams.delete(reqId);
-                  emit("UPSTREAM_ERROR", {
-                    reqId,
-                    status: response.status || 0,
-                    isChatStream: true,
-                    reason: String(
-                      streamErr && streamErr.message ? streamErr.message : streamErr
-                    )
-                  });
-                }
-              })();
-            } else {
-              activeChatStreams.delete(reqId);
-              emit("UPSTREAM_END", {
-                reqId,
-                status: response.status,
-                durationMs: Date.now() - startTs,
-                ttfbMs: firstByteTs - startTs,
-                totalBytes: 0
-              });
-            }
-          } catch (_) {
-            activeChatStreams.delete(reqId);
-            emit("UPSTREAM_END", {
-              reqId,
-              status: response.status,
-              durationMs: Date.now() - startTs
-            });
-          }
         }
         return response;
       } catch (err) {
-        if (isChatStream) activeChatStreams.delete(reqId);
+        activeChatStreams.delete(reqId);
         emit("UPSTREAM_ERROR", {
           reqId,
           status: 0,
-          reason: String(err && err.message ? err.message : err),
-          isChatStream
+          isChatStream: true,
+          reason: String(err && err.message ? err.message : err)
         });
         throw err;
       }

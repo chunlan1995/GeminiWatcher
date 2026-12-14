@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "minExtensionVersion": "2.2.0",
-  "updatedAt": "2026-12-10T02:30:00Z",
-  "notes": "GeminiWatcher 云端热更新选择器与关键字基线（含模型切换选择器，纯 JSON 配置免重载生效）",
+  "minExtensionVersion": "2.3.0",
+  "updatedAt": "2026-12-14T03:00:00Z",
+  "notes": "GeminiWatcher v2.3.0 云端热更新选择器基线（含加载点点点/动画检测与模型切换选择器）",
   "selectors": {
     "editor": [
       "rich-textarea div.ql-editor[contenteditable=\"true\"]",
@@ -71,6 +71,11 @@
       "mat-progress-spinner",
       "mat-progress-bar",
       "[role=\"progressbar\"]",
+      ".response-container-loader",
+      ".loading-dots",
+      ".shimmer",
+      "bard-avatar[animating]",
+      "bard-avatar[is-animating]",
       ".tool-call-in-progress"
     ],
     "retryButton": [

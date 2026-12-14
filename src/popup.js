@@ -101,6 +101,7 @@ function addNewToolFromInput() {
 }
 
 function buildPatch() {
+  const dotsVal = Number(document.getElementById("dotsStalledSec").value);
   return {
     autoMountToolsEnabled: document.getElementById("autoMountToolsEnabled").checked,
     mountTools: mountTools.map((t) => ({ name: t.name, enabled: Boolean(t.enabled) })),
@@ -120,9 +121,11 @@ function buildPatch() {
       "autoApproveBlacklistEnabled"
     ).checked,
     autoApproveBlacklist: document.getElementById("autoApproveBlacklist").value.trim(),
+    dotsStalledSec: Number.isFinite(dotsVal) && dotsVal >= 15 ? Math.min(300, dotsVal) : 45,
+    autoReloadOnStall: document.getElementById("autoReloadOnStall").checked,
+    autoMigrateOnDeadlock: document.getElementById("autoMigrateOnDeadlock").checked,
     userTypingGuardEnabled: document.getElementById("userTypingGuardEnabled").checked,
     audioKeepAlive: document.getElementById("audioKeepAlive").checked,
-    autoReloadOnStall: document.getElementById("autoReloadOnStall").checked,
     notifyOnEvents: document.getElementById("notifyOnEvents").checked,
     soundAlertEnabled: document.getElementById("soundAlertEnabled").checked,
     githubAutoCheckUpdate: document.getElementById("githubAutoCheckUpdate").checked,
@@ -143,7 +146,7 @@ function scheduleAutoSave(delayMs = 350) {
 }
 
 function renderGitHubStatus(upd, rulesCache) {
-  const curVer = chrome.runtime.getManifest().version || "2.2.0";
+  const curVer = chrome.runtime.getManifest().version || "2.3.0";
   const strip = document.getElementById("updateStrip");
   const topBtn = document.getElementById("openUpdaterTopBtn");
   const sysBadge = document.getElementById("sysUpdateBadge");
@@ -178,7 +181,7 @@ function renderGitHubStatus(upd, rulesCache) {
 function loadForm() {
   isHydrating = true;
   document.getElementById("versionTag").textContent = `v${
-    chrome.runtime.getManifest().version || "2.2.0"
+    chrome.runtime.getManifest().version || "2.3.0"
   }`;
 
   chrome.storage.local.get(null, (raw) => {
@@ -211,11 +214,16 @@ function loadForm() {
     document.getElementById("autoApproveBlacklist").value =
       cfg.autoApproveBlacklist ?? DEFAULT_APPROVAL_BLACKLIST_GENERAL;
 
+    document.getElementById("dotsStalledSec").value =
+      Number(cfg.dotsStalledSec) >= 15 ? Number(cfg.dotsStalledSec) : 45;
+    document.getElementById("autoReloadOnStall").checked =
+      cfg.autoReloadOnStall !== false;
+    document.getElementById("autoMigrateOnDeadlock").checked = Boolean(
+      cfg.autoMigrateOnDeadlock
+    );
     document.getElementById("userTypingGuardEnabled").checked =
       cfg.userTypingGuardEnabled !== false;
     document.getElementById("audioKeepAlive").checked = cfg.audioKeepAlive !== false;
-    document.getElementById("autoReloadOnStall").checked =
-      cfg.autoReloadOnStall !== false;
     document.getElementById("notifyOnEvents").checked = cfg.notifyOnEvents !== false;
     document.getElementById("soundAlertEnabled").checked =
       cfg.soundAlertEnabled !== false;
@@ -246,6 +254,9 @@ async function pollLiveStatus() {
         pill.textContent = phase;
         const colors = {
           BLOCKED: "#dc2626",
+          DEADLOCKED: "#dc2626",
+          STUCK_DOTS: "#ea580c",
+          RECOVERING: "#f97316",
           ANALYZING: "#2563eb",
           OPT_PICK: "#2563eb",
           STREAMING: "#d97706",
@@ -344,9 +355,10 @@ document.addEventListener("DOMContentLoaded", () => {
     "autoApproveTools",
     "autoApprovePriority",
     "autoApproveBlacklistEnabled",
+    "autoReloadOnStall",
+    "autoMigrateOnDeadlock",
     "userTypingGuardEnabled",
     "audioKeepAlive",
-    "autoReloadOnStall",
     "notifyOnEvents",
     "soundAlertEnabled",
     "githubAutoCheckUpdate",
@@ -356,7 +368,13 @@ document.addEventListener("DOMContentLoaded", () => {
     if (el) el.addEventListener("change", saveFormNow);
   });
 
-  ["analyzerModelName", "continueText", "continueTriggerKeywords", "autoApproveBlacklist"].forEach((id) => {
+  [
+    "analyzerModelName",
+    "continueText",
+    "continueTriggerKeywords",
+    "autoApproveBlacklist",
+    "dotsStalledSec"
+  ].forEach((id) => {
     const el = document.getElementById(id);
     if (el) el.addEventListener("input", () => scheduleAutoSave());
   });
@@ -380,6 +398,28 @@ document.addEventListener("DOMContentLoaded", () => {
       pollLiveStatus();
     } else {
       showToast("重置失败: " + ((res && res.error) || ""), "#ef4444");
+    }
+  });
+
+  document.getElementById("unstickNowBtn").addEventListener("click", async () => {
+    showToast("正在对当前 Gemini 会话执行停止并原地重试...", "#fb923c");
+    const res = await chrome.runtime.sendMessage({
+      type: "DISPATCH_TO_GEMINI_TAB",
+      payload: { action: "UNSTICK_NOW" }
+    });
+    if (!res || !res.ok) {
+      showToast((res && res.error) || "未找到打开的 Gemini 对话页", "#ef4444");
+    }
+  });
+
+  document.getElementById("rescueNewSessionBtn").addEventListener("click", async () => {
+    showToast("正在提取上下文并开启干净新会话续接...", "#f87171");
+    const res = await chrome.runtime.sendMessage({
+      type: "DISPATCH_TO_GEMINI_TAB",
+      payload: { action: "RESCUE_NEW_SESSION", autoSend: true }
+    });
+    if (!res || !res.ok) {
+      showToast((res && res.error) || "未找到打开的 Gemini 对话页", "#ef4444");
     }
   });
 

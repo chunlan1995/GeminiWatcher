@@ -1,11 +1,11 @@
 /**
- * GeminiWatcher v2.1.0 Background Service Worker
+ * GeminiWatcher v2.3.0 Background Service Worker
  * 职责：
- * 1. 独立后台分析会话调度 (Separate-Session Option Analyzer)：自动维护一个独立 Gemini 标签页，分析主会话最新回复的可选回答选项并返回 JSON
+ * 1. 独立后台 Hydrogen 分析会话调度 (Separate-Session Option Analyzer)
  * 2. 防丢弃保护：锁定所有 gemini.google.com 标签页 autoDiscardable = false
  * 3. 工具栏实时状态徽章 (Badge) & 多标签会话列表管理
  * 4. GitHub 直连自更新检测 & 云端规则/选择器热同步
- * 5. 网络探测安全刷新与快捷键路由
+ * 5. 网络探测安全刷新 + 刷新后恢复快照持久化 + 死锁一键开启新会话续接 (RESCUE_TO_NEW_SESSION)
  */
 
 importScripts("/src/presets.js");
@@ -271,6 +271,15 @@ async function updateActionBadge() {
     ) {
       text = "BLK";
       color = "#dc2626";
+    } else if (session && session.phase === "DEADLOCKED") {
+      text = "ERR";
+      color = "#dc2626";
+    } else if (
+      session &&
+      (session.phase === "STUCK_DOTS" || session.phase === "RECOVERING")
+    ) {
+      text = "STK";
+      color = "#ea580c";
     } else if (session && session.phase === "OPT_PICK") {
       text = "OPT";
       color = "#2563eb";
@@ -518,6 +527,7 @@ async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
   const session = tabSessions.get(tabId) || {};
   if (!manualForce) {
     if (
+      session.phase === "DEADLOCKED" ||
       session.phase === "OPT_PICK" ||
       session.phase === "WAIT_APPROVAL" ||
       session.phase === "USER_TYPING" ||
@@ -540,6 +550,29 @@ async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
     return { ok: false, skipped: "maxReloads exceeded" };
   }
 
+  const convId =
+    String(snapshotPayload.convId || extractConvIdFromUrl(tab.url) || "").trim();
+  const persistRecoverySnapshot = async () => {
+    const recoveryRecord = {
+      tabId,
+      convId,
+      url: tab.url || "",
+      reason: String(reason || "检测到会话卡顿"),
+      timestamp: Date.now(),
+      reloadCount: nextReloadCount,
+      deadlockStrikes: Number(snapshotPayload.deadlockStrikes) || 0,
+      preReloadProgressFp: String(snapshotPayload.preReloadProgressFp || ""),
+      lastUserPrompt: String(snapshotPayload.lastUserPrompt || "").slice(0, 2000),
+      preReloadUserCount: Number(snapshotPayload.preReloadUserCount) || 0,
+      preReloadModelCount: Number(snapshotPayload.preReloadModelCount) || 0
+    };
+    const payload = { [`gw_recovery_tab_${tabId}`]: recoveryRecord };
+    if (convId) payload[`gw_recovery_conv_${convId}`] = recoveryRecord;
+    try {
+      await chrome.storage.local.set(payload);
+    } catch (_) {}
+  };
+
   const probe = await probeGeminiConnectivity();
   if (!probe.online) {
     pendingReloadWaiters.add(tabId);
@@ -551,6 +584,7 @@ async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
           pendingReloadWaiters.delete(tabId);
           lastReloadAtByTab.set(tabId, Date.now());
           persistSessionCache();
+          await persistRecoverySnapshot();
           await chrome.tabs.reload(tabId, { bypassCache: false });
           await lockTabAntiDiscard(tabId);
           return;
@@ -564,9 +598,10 @@ async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
 
   lastReloadAtByTab.set(tabId, Date.now());
   persistSessionCache();
+  await persistRecoverySnapshot();
   await chrome.tabs.reload(tabId, { bypassCache: false });
   await lockTabAntiDiscard(tabId);
-  await pushNotification("已执行失活安全刷新", `${reason}（第 ${nextReloadCount} 次）`);
+  await pushNotification("已执行防卡死安全刷新", `${reason}（第 ${nextReloadCount} 次）`);
   return { ok: true, reloadCount: nextReloadCount };
 }
 
@@ -809,6 +844,41 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           msg.snapshot || {}
         );
         sendResponse(res);
+        break;
+      }
+
+      case "RESCUE_TO_NEW_SESSION": {
+        try {
+          const rescuePrompt = String(msg.rescuePrompt || "").trim();
+          const autoSend = msg.autoSend !== false;
+          const created = await chrome.tabs.create({
+            url: "https://gemini.google.com/app",
+            active: true
+          });
+          if (!created || !created.id) {
+            sendResponse({ ok: false, error: "无法创建新 Gemini 会话标签页" });
+            return;
+          }
+          await lockTabAntiDiscard(created.id);
+          await chrome.storage.local.set({
+            gw_pending_rescue: {
+              targetTabId: created.id,
+              rescuePrompt,
+              autoSend,
+              sourceUrl: String(msg.sourceUrl || ""),
+              createdAt: Date.now()
+            }
+          });
+          await pushNotification(
+            "已开启干净新会话续接",
+            autoSend
+              ? "原卡死会话的最近上下文已自动带入新会话并发送。"
+              : "原卡死会话的最近上下文已填入新会话输入框。"
+          );
+          sendResponse({ ok: true, tabId: created.id });
+        } catch (err) {
+          sendResponse({ ok: false, error: String(err && err.message ? err.message : err) });
+        }
         break;
       }
 
