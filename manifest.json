@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "GeminiWatcher - Smart @Mount, Option Picker & Auto-Continue",
-  "version": "2.1.0",
-  "description": "Gemini 网页版增强：输入框上方悬浮 @工具开关并在发送时自动前置挂载、独立后台会话分析回复选项并弹窗选答、识别要求继续时自动发送继续、工具弹窗自动审批与 GitHub 一键自更新。",
+  "name": "GeminiWatcher - Smart @Mount, Hydrogen Option Picker & Auto-Continue",
+  "version": "2.2.0",
+  "description": "Gemini 网页版增强：输入框上方悬浮 @工具开关（发送时自动前置挂载）、独立 Hydrogen 会话分析回复选项并自动填充到输入框上方 UI（点击填入聊天框）、识别要求继续自动发继续、工具自动审批与 GitHub 一键自更新。",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
@@ -26,7 +26,7 @@
   },
   "action": {
     "default_popup": "src/popup.html",
-    "default_title": "GeminiWatcher v2.1.0 控制台",
+    "default_title": "GeminiWatcher v2.2.0 控制台",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",

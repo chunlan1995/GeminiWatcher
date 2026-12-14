@@ -250,7 +250,7 @@
       <div class="brand">
         <img src="../icons/icon48.png" alt="GW" />
         <span class="brand-name">GeminiWatcher</span>
-        <span id="versionTag" class="ver-tag">v2.1.0</span>
+        <span id="versionTag" class="ver-tag">v2.2.0</span>
         <span id="livePhase" class="pill">待命</span>
       </div>
       <div class="top-actions">
@@ -288,20 +288,24 @@
         </div>
       </div>
 
-      <!-- 2. 独立会话分析回答选项弹窗 -->
+      <!-- 2. 独立 Hydrogen 会话分析回答选项 -->
       <div class="card">
         <div class="card-hdr">
-          <span class="card-title">🧠 独立会话分析选项并弹窗</span>
+          <span class="card-title">🧠 独立 Hydrogen 会话分析选项</span>
           <input type="checkbox" id="optionAnalyzerEnabled" />
         </div>
-        <p class="sub-hint">收到模型回复后，自动通过一个单独的后台 Gemini 会话提炼可选回答选项，并弹出卡片让你一键选答。</p>
+        <p class="sub-hint">自动使用独立后台 Hydrogen 会话分析最新回复，将选项直接填充到输入框上方 UI，点击即填入下方聊天框。</p>
+        <div class="field" style="margin-bottom:7px;">
+          <label for="analyzerModelName">分析会话使用的模型（自动切换下拉菜单）</label>
+          <input type="text" id="analyzerModelName" placeholder="Hydrogen" />
+        </div>
         <div class="switch-row" style="margin-bottom:7px;">
-          <label for="optionAnalyzerAutoPopup">分析完成后自动弹出选择框</label>
+          <label for="optionAnalyzerAutoPopup">分析完成后同时弹出放大弹窗（默认仅内联填充在上方 UI）</label>
           <input type="checkbox" id="optionAnalyzerAutoPopup" />
         </div>
         <div id="analyzerStatusLine" style="font-size:11px;color:#93c5fd;margin-bottom:7px;">独立分析会话：待命（首次分析自动在后台开启）</div>
         <div class="btn-row">
-          <button type="button" id="analyzeNowBtn" class="primary" style="flex:1.2;">🔍 立即分析当前回复</button>
+          <button type="button" id="analyzeNowBtn" class="primary" style="flex:1.2;">🔍 立即用 Hydrogen 分析</button>
           <button type="button" id="resetAnalyzerBtn" style="flex:1;">🔄 重置分析会话</button>
         </div>
       </div>

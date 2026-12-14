@@ -1,13 +1,11 @@
 /**
- * GeminiWatcher v2.1.0 Shared Core Logic
- * 职责：
- * 1. 极简清晰的配置结构与迁移器（@挂载开关列表、识别「继续」自动推进、独立会话选项分析、工具自动审批）
- * 2. 「要求用户输入继续」意图识别器 (detectContinuePrompt)
- * 3. 独立分析会话提示词构造 & 选项 JSON 解析器 (buildOptionAnalysisPrompt / parseOptionAnalysisResponse) + 本地兜底选项解析
- * 4. 工具授权按钮打分与黑名单安全拦截、上下文压缩保护、云端选择器热同步与 SemVer 比较
+ * GeminiWatcher v2.2.0 Shared Core Logic
+ * - 默认使用 Hydrogen 模型在独立会话中分析回复选项
+ * - 超强健 JSON 扫描解析器（平衡括号扫描 + 代码块提取 + 尾随逗号/弯引号修复 + 多字段名兼容）
+ * - @挂载开关列表管理 + 识别要求「继续」自动推进 + 工具审批与黑名单 + 云端规则热同步
  */
 (() => {
-  const EXTENSION_VERSION = "2.1.0";
+  const EXTENSION_VERSION = "2.2.0";
 
   const GITHUB_DEFAULTS = {
     repo: "chunlan1995/GeminiWatcher",
@@ -25,7 +23,7 @@
 
   const DEFAULT_REMOTE_RULES = {
     schemaVersion: 1,
-    updatedAt: "2026-12-10T00:00:00Z",
+    updatedAt: "2026-12-10T02:30:00Z",
     selectors: {
       editor: [
         'rich-textarea div.ql-editor[contenteditable="true"]',
@@ -39,6 +37,23 @@
         ".input-area",
         ".text-input-field",
         "rich-textarea"
+      ],
+      modelSwitcherButton: [
+        "bard-mode-switcher button",
+        '[data-test-id="bard-mode-menu-button"]',
+        'button[data-test-id*="mode-switcher" i]',
+        'button[data-test-id*="model-picker" i]',
+        'button[aria-label*="Switch model" i]',
+        'button[aria-label*="Select model" i]',
+        'button[aria-label*="选择模型"]',
+        'button[aria-label*="切换模型"]'
+      ],
+      modelMenuOption: [
+        '.cdk-overlay-pane [role="menuitemradio"]',
+        '.cdk-overlay-pane [role="menuitem"]',
+        '.cdk-overlay-pane [role="option"]',
+        ".cdk-overlay-pane .mat-mdc-menu-item",
+        ".cdk-overlay-pane button"
       ],
       sendButton: [
         "button.send-button",
@@ -113,10 +128,10 @@
   };
 
   const DEFAULT_CONFIG = {
-    // 1. 输入框上方悬浮 @挂载开关条（点击按钮为开关，发送时自动前置挂载）
+    // 1. 输入框上方悬浮 @挂载开关条（点击为开关，发送时自动前置挂载）
     autoMountToolsEnabled: true,
-    mountTools: [], // Array<{ name: string, enabled: boolean }>
-    autoMountToolsList: "", // 兼容旧字段
+    mountTools: [],
+    autoMountToolsList: "",
 
     // 2. 极简自动推进：仅在回复要求用户输入「继续」时自动发送「继续」
     autoContinueEnabled: true,
@@ -124,13 +139,14 @@
     continueTriggerKeywords: DEFAULT_CONTINUE_TRIGGER_KEYWORDS,
     silenceMs: 2800,
 
-    // 3. 独立会话选项分析 & 弹窗选择
+    // 3. 独立 Hydrogen 会话选项分析 -> 自动填充到输入框上方 UI（点击填入聊天框）
     optionAnalyzerEnabled: true,
-    optionAnalyzerAutoPopup: true,
+    analyzerModelName: "Hydrogen",
+    optionAnalyzerAutoPopup: false, // 默认直接填充到输入框上方内联 UI 条，不遮挡阅读；也可手动展开弹窗
 
     // 4. 工具弹窗自动审批 + 高危黑名单
     autoApproveTools: true,
-    autoApprovePriority: "always_first", // "always_first" | "once_first"
+    autoApprovePriority: "always_first",
     autoApproveWhenPaused: true,
     autoApproveBlacklistEnabled: true,
     autoApproveBlacklist: DEFAULT_APPROVAL_BLACKLIST_GENERAL,
@@ -157,9 +173,9 @@
     githubAutoCheckUpdate: true,
     githubAutoSyncRules: true,
 
-    // 兼容标记
     enabled: true,
-    migratedV210Simple: true
+    migratedV210Simple: true,
+    migratedV220Hydrogen: true
   };
 
   function parseCommaTerms(raw) {
@@ -170,9 +186,6 @@
       .filter(Boolean);
   }
 
-  /**
-   * 规范化 @挂载工具开关列表：每项为 { name: string, enabled: boolean }
-   */
   function normalizeMountTools(rawTools, legacyListStr = "") {
     const out = [];
     const seen = new Set();
@@ -190,18 +203,15 @@
 
     if (Array.isArray(rawTools)) {
       for (const item of rawTools) {
-        if (typeof item === "string") {
-          addItem(item, true);
-        } else if (item && typeof item === "object" && item.name) {
+        if (typeof item === "string") addItem(item, true);
+        else if (item && typeof item === "object" && item.name) {
           addItem(item.name, item.enabled !== false);
         }
       }
     }
 
     if (!out.length && legacyListStr && String(legacyListStr).trim()) {
-      for (const term of parseCommaTerms(legacyListStr)) {
-        addItem(term, true);
-      }
+      for (const term of parseCommaTerms(legacyListStr)) addItem(term, true);
     }
 
     return out;
@@ -240,27 +250,33 @@
       if (typeof existing.optionAnalyzerEnabled !== "boolean") {
         merged.optionAnalyzerEnabled = true;
       }
-      if (typeof existing.optionAnalyzerAutoPopup !== "boolean") {
-        merged.optionAnalyzerAutoPopup = true;
-      }
       if (typeof existing.autoMountToolsEnabled !== "boolean") {
         merged.autoMountToolsEnabled = true;
       }
       if (!existing.githubRepo) merged.githubRepo = GITHUB_DEFAULTS.repo;
       if (!existing.githubBranch) merged.githubBranch = GITHUB_DEFAULTS.branch;
       merged.migratedV210Simple = true;
-
       Object.assign(patch, {
         autoContinueEnabled: merged.autoContinueEnabled,
         continueText: merged.continueText,
         continueTriggerKeywords: merged.continueTriggerKeywords,
         optionAnalyzerEnabled: merged.optionAnalyzerEnabled,
-        optionAnalyzerAutoPopup: merged.optionAnalyzerAutoPopup,
         autoMountToolsEnabled: merged.autoMountToolsEnabled,
         mountTools: merged.mountTools,
         githubRepo: merged.githubRepo,
         githubBranch: merged.githubBranch,
         migratedV210Simple: true
+      });
+    }
+
+    if (!existing.migratedV220Hydrogen) {
+      merged.analyzerModelName =
+        (existing.analyzerModelName && String(existing.analyzerModelName).trim()) ||
+        "Hydrogen";
+      merged.migratedV220Hydrogen = true;
+      Object.assign(patch, {
+        analyzerModelName: merged.analyzerModelName,
+        migratedV220Hydrogen: true
       });
     }
 
@@ -386,11 +402,6 @@
   const EXPLICIT_CONTINUE_RX =
     /(?:请|可以|直接|只需|只需要)?\s*(?:输入|回复|发送|告诉我|说|敲|打)\s*[「“"『【(]?\s*继续\s*[」”"』】)]?|(?:如果|若|确认)[^。\n]{0,20}(?:请|直接)?\s*(?:输入|回复|说)\s*[「“"]?继续[」”"]?|是否(?:需要我)?继续|要(?:我)?继续吗|需要(?:我)?继续(?:吗|下一步)?|(?:type|reply|say|enter|send)\s+["'“]?continue["'”]?|(?:shall|should)\s+i\s+(?:continue|proceed)\??|want\s+me\s+to\s+continue\??/i;
 
-  /**
-   * 检测最新回复末尾是否明确要求用户输入「继续」。
-   * 若末尾同时出现明显的“多方案选择”提问（如方案A/方案B、请选择），返回 shouldContinue: false，
-   * 交由独立分析会话弹出选项框让用户选择，避免草率发「继续」。
-   */
   function detectContinuePrompt(scopedTexts, customKeywords = "") {
     const texts =
       typeof scopedTexts === "string"
@@ -408,7 +419,6 @@
       }
     }
 
-    // 若明显是在让用户从多个方案里做选择，则不要自动发「继续」，交给选项弹窗！
     if (MULTI_OPTION_SIGNAL_RX.test(tail)) {
       return { matched: false, reason: "", hasChoices: true };
     }
@@ -454,23 +464,17 @@
     return { matched: false, reason: "" };
   }
 
-  // ==================== 2. 独立会话选项分析提示词 & JSON 解析 ====================
+  // ==================== 2. 独立 Hydrogen 会话分析提示词 & 超强健 JSON 解析器 ====================
   function buildOptionAnalysisPrompt(replyText) {
     const clipped = String(replyText || "").trim().slice(-2800);
     return [
       "你是对话选项分析助手。请分析下方 AI 回复，提炼用户下一步可以选择的回答选项。",
-      "请严格只输出一段纯 JSON（不要输出任何解释或额外文字），格式如下：",
-      '{',
-      '  "needsContinueOnly": false,',
-      '  "summary": "用15~35字概括当前 AI 正在等用户决定或反馈什么",',
-      '  "options": [',
-      '    { "label": "简短按钮名(<=18字)", "reply": "用户选中后直接发送给 AI 的完整自然回复", "recommended": true }',
-      '  ]',
-      '}',
-      "判断规则：",
-      "1. 如果 AI 回复仅仅是在等用户输入“继续”往下推进，没有让用户选方案，请设 needsContinueOnly 为 true，options 设为空数组 []。",
-      "2. 如果 AI 回复给出了多个方案/方向、提出了问题、需要用户确认细节或给出反馈，请提炼 2~5 个最实用清晰的可选回答放入 options（可以标记最稳妥的 1 项 recommended: true）。",
-      "3. 如果 AI 已经完全答完且不需要用户再回答什么，设 needsContinueOnly 为 false，options 设为 []。",
+      "请严格只输出一个 JSON 对象（不要输出任何多余解释），格式如下：",
+      '{"needsContinueOnly":false,"summary":"一句话概括当前需要决定或反馈什么","options":[{"label":"简短按钮标题(<=16字)","reply":"选中后填入聊天框的完整回复","recommended":true}]}',
+      "规则：",
+      "1. 如果回复只是让用户输入“继续”往下走，设 needsContinueOnly 为 true，options 为 []。",
+      "2. 如果回复给出多个方案/方向、提问、待确认项或下一步建议，提炼 2~5 个最实用清晰的可选回答放入 options。",
+      "3. 即使回复是阶段性总结，只要通常有自然的下一步追问（如确认通过、要求补充测试、优化细节），也可以提供 2~3 个实用回复选项。",
       "",
       "待分析的 AI 回复：",
       "<<<",
@@ -479,57 +483,198 @@
     ].join("\n");
   }
 
-  function parseOptionAnalysisResponse(rawText) {
-    const text = String(rawText || "").trim();
-    if (!text) return null;
+  /**
+   * 扫描文本中所有括号平衡的 JSON 对象 / 数组片段（正确处理字符串内部的引号与转义字符）
+   */
+  function extractBalancedJsonCandidates(rawText) {
+    const text = String(rawText || "");
+    const candidates = [];
 
-    const tryParse = (candidate) => {
-      try {
-        return JSON.parse(candidate);
-      } catch (_) {
-        return null;
-      }
-    };
-
-    let obj = null;
-    const fenceMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    if (fenceMatch && fenceMatch[1]) {
-      obj = tryParse(fenceMatch[1].trim());
+    // 1. 优先提取 ```json ... ``` 或 ``` ... ``` 代码块
+    const fenceRx = /```(?:json)?\s*([\s\S]*?)```/gi;
+    let fm;
+    while ((fm = fenceRx.exec(text)) !== null) {
+      if (fm[1] && fm[1].trim()) candidates.push(fm[1].trim());
     }
-    if (!obj) {
-      const firstBrace = text.indexOf("{");
-      const lastBrace = text.lastIndexOf("}");
-      if (firstBrace !== -1 && lastBrace > firstBrace) {
-        obj = tryParse(text.slice(firstBrace, lastBrace + 1));
+
+    // 2. 扫描所有顶层括号平衡的 {...} 与 [...] 块
+    for (let i = 0; i < text.length; i++) {
+      const openCh = text[i];
+      if (openCh !== "{" && openCh !== "[") continue;
+      const closeCh = openCh === "{" ? "}" : "]";
+
+      let depth = 0;
+      let inStr = false;
+      let escaped = false;
+      for (let j = i; j < text.length; j++) {
+        const ch = text[j];
+        if (inStr) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === "\\") {
+            escaped = true;
+          } else if (ch === '"') {
+            inStr = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inStr = true;
+          continue;
+        }
+        if (ch === openCh) depth += 1;
+        else if (ch === closeCh) {
+          depth -= 1;
+          if (depth === 0) {
+            const slice = text.slice(i, j + 1).trim();
+            if (slice.length >= 2) candidates.push(slice);
+            i = j;
+            break;
+          }
+        }
       }
     }
-    if (!obj || typeof obj !== "object") return null;
 
-    const needsContinueOnly = Boolean(obj.needsContinueOnly);
+    return candidates;
+  }
+
+  function tryRepairAndParseJson(candidate) {
+    const clean = String(candidate || "")
+      .replace(/^\uFEFF/, "")
+      .replace(/[\u200B-\u200D]/g, "")
+      .trim();
+    if (!clean) return null;
+
+    // 1. 直接解析
+    try {
+      return JSON.parse(clean);
+    } catch (_) {}
+
+    // 2. 修复尾随逗号 (e.g. , } 或 , ])
+    const noTrailingComma = clean.replace(/,\s*([}\]])/g, "$1");
+    try {
+      return JSON.parse(noTrailingComma);
+    } catch (_) {}
+
+    // 3. 修复中文弯引号被误用作 JSON 键/值边界的情况
+    const normalizedQuotes = noTrailingComma
+      .replace(/[“”]/g, '"')
+      .replace(/[‘’]/g, "'");
+    try {
+      return JSON.parse(normalizedQuotes);
+    } catch (_) {}
+
+    return null;
+  }
+
+  function normalizeParsedAnalysisObject(parsed) {
+    if (!parsed || typeof parsed !== "object") return null;
+
+    // 兼容直接返回顶层数组 [{ label, reply }, ...] 或 ["回复1", "回复2"]
+    let obj = parsed;
+    if (Array.isArray(parsed)) {
+      obj = { needsContinueOnly: false, summary: "", options: parsed };
+    }
+
+    const rawOptions =
+      (Array.isArray(obj.options) && obj.options) ||
+      (Array.isArray(obj.choices) && obj.choices) ||
+      (Array.isArray(obj.answers) && obj.answers) ||
+      (Array.isArray(obj.suggestions) && obj.suggestions) ||
+      (Array.isArray(obj.replies) && obj.replies) ||
+      (Array.isArray(obj.items) && obj.items) ||
+      (Array.isArray(obj.candidates) && obj.candidates) ||
+      null;
+
+    const hasContinueFlag =
+      "needsContinueOnly" in obj ||
+      "needs_continue_only" in obj ||
+      "continueOnly" in obj;
+    const hasSummary = typeof obj.summary === "string";
+
+    // 必须具备目标结构特征，避免把正文里偶然出现的无关 JSON（如 {"a":1}）误当选项
+    if (!rawOptions && !hasContinueFlag && !hasSummary) {
+      return null;
+    }
+
+    const needsContinueOnly = Boolean(
+      obj.needsContinueOnly ?? obj.needs_continue_only ?? obj.continueOnly
+    );
     const summary =
       typeof obj.summary === "string" ? obj.summary.trim().slice(0, 140) : "";
 
-    const rawOptions = Array.isArray(obj.options) ? obj.options : [];
     const options = [];
-    for (const item of rawOptions) {
-      if (!item || typeof item !== "object") continue;
-      const label = String(item.label || item.title || "").trim().slice(0, 48);
-      const reply = String(item.reply || item.prompt || item.text || label).trim();
-      if (!label && !reply) continue;
-      options.push({
-        label: label || reply.slice(0, 24),
-        reply: reply || label,
-        recommended: Boolean(item.recommended)
-      });
+    for (const item of rawOptions || []) {
+      if (typeof item === "string") {
+        const s = item.trim();
+        if (!s) continue;
+        options.push({
+          label: s.slice(0, 22),
+          reply: s,
+          recommended: options.length === 0
+        });
+      } else if (item && typeof item === "object") {
+        const label = String(
+          item.label ??
+            item.title ??
+            item.name ??
+            item.option ??
+            item.short ??
+            item.key ??
+            ""
+        )
+          .trim()
+          .slice(0, 48);
+        const reply = String(
+          item.reply ??
+            item.text ??
+            item.content ??
+            item.prompt ??
+            item.answer ??
+            item.message ??
+            item.value ??
+            item.response ??
+            label
+        ).trim();
+        if (!label && !reply) continue;
+        options.push({
+          label: label || reply.slice(0, 22),
+          reply: reply || label,
+          recommended: Boolean(item.recommended ?? item.isRecommended ?? item.default)
+        });
+      }
       if (options.length >= 6) break;
     }
 
     return { needsContinueOnly, summary, options };
   }
 
-  /**
-   * 本地轻量兜底选项提取（仅当独立分析会话超时/不可用时启用）
-   */
+  function parseOptionAnalysisResponse(rawText) {
+    const text = String(rawText || "").trim();
+    if (!text) return null;
+
+    // 1. 先尝试整段直接解析
+    const direct = normalizeParsedAnalysisObject(tryRepairAndParseJson(text));
+    if (direct) return direct;
+
+    // 2. 扫描所有候选块，优先挑选包含最多 options 的合法结构
+    const candidates = extractBalancedJsonCandidates(text);
+    let best = null;
+    for (const cand of candidates) {
+      const parsed = tryRepairAndParseJson(cand);
+      const norm = normalizeParsedAnalysisObject(parsed);
+      if (!norm) continue;
+      if (
+        !best ||
+        norm.options.length > best.options.length ||
+        (norm.options.length === best.options.length && norm.needsContinueOnly)
+      ) {
+        best = norm;
+      }
+    }
+    return best;
+  }
+
   function extractLocalFallbackOptions(scopedTexts) {
     const texts =
       typeof scopedTexts === "string"
@@ -719,6 +864,7 @@
     buildScopedTextsFromRawMarkdown,
     detectContinuePrompt,
     buildOptionAnalysisPrompt,
+    extractBalancedJsonCandidates,
     parseOptionAnalysisResponse,
     extractLocalFallbackOptions,
     classifyApprovalLabel,

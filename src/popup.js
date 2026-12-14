@@ -106,6 +106,8 @@ function buildPatch() {
     mountTools: mountTools.map((t) => ({ name: t.name, enabled: Boolean(t.enabled) })),
     autoMountToolsList: mountTools.map((t) => t.name).join(", "),
     optionAnalyzerEnabled: document.getElementById("optionAnalyzerEnabled").checked,
+    analyzerModelName:
+      document.getElementById("analyzerModelName").value.trim() || "Hydrogen",
     optionAnalyzerAutoPopup: document.getElementById("optionAnalyzerAutoPopup").checked,
     autoContinueEnabled: document.getElementById("autoContinueEnabled").checked,
     continueText: document.getElementById("continueText").value.trim() || "继续",
@@ -141,7 +143,7 @@ function scheduleAutoSave(delayMs = 350) {
 }
 
 function renderGitHubStatus(upd, rulesCache) {
-  const curVer = chrome.runtime.getManifest().version || "2.1.0";
+  const curVer = chrome.runtime.getManifest().version || "2.2.0";
   const strip = document.getElementById("updateStrip");
   const topBtn = document.getElementById("openUpdaterTopBtn");
   const sysBadge = document.getElementById("sysUpdateBadge");
@@ -176,7 +178,7 @@ function renderGitHubStatus(upd, rulesCache) {
 function loadForm() {
   isHydrating = true;
   document.getElementById("versionTag").textContent = `v${
-    chrome.runtime.getManifest().version || "2.1.0"
+    chrome.runtime.getManifest().version || "2.2.0"
   }`;
 
   chrome.storage.local.get(null, (raw) => {
@@ -189,8 +191,11 @@ function loadForm() {
 
     document.getElementById("optionAnalyzerEnabled").checked =
       cfg.optionAnalyzerEnabled !== false;
-    document.getElementById("optionAnalyzerAutoPopup").checked =
-      cfg.optionAnalyzerAutoPopup !== false;
+    document.getElementById("analyzerModelName").value =
+      cfg.analyzerModelName || "Hydrogen";
+    document.getElementById("optionAnalyzerAutoPopup").checked = Boolean(
+      cfg.optionAnalyzerAutoPopup
+    );
     document.getElementById("autoContinueEnabled").checked =
       cfg.autoContinueEnabled !== false;
     document.getElementById("continueText").value = cfg.continueText || "继续";
@@ -351,7 +356,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (el) el.addEventListener("change", saveFormNow);
   });
 
-  ["continueText", "continueTriggerKeywords", "autoApproveBlacklist"].forEach((id) => {
+  ["analyzerModelName", "continueText", "continueTriggerKeywords", "autoApproveBlacklist"].forEach((id) => {
     const el = document.getElementById(id);
     if (el) el.addEventListener("input", () => scheduleAutoSave());
   });

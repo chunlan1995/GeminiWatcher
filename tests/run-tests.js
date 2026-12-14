@@ -142,7 +142,7 @@ test("detectContinuePrompt triggers on explicit continue requests only", () => {
   assert.strictEqual(normalDone.matched, false);
 });
 
-test("parseOptionAnalysisResponse parses fenced and raw JSON cleanly", () => {
+test("parseOptionAnalysisResponse parses fenced, noisy, trailing-comma, multi-block, and alternate-key JSON cleanly", () => {
   const fenced = '```json\n{"needsContinueOnly":false,"summary":"请选择架构方案","options":[{"label":"采用方案 A","reply":"请按方案 A 落地实现","recommended":true},{"label":"先写测试","reply":"先补充单元测试"}]}\n```';
   const parsed = GW.parseOptionAnalysisResponse(fenced);
   assert.ok(parsed);
@@ -150,6 +150,32 @@ test("parseOptionAnalysisResponse parses fenced and raw JSON cleanly", () => {
   assert.strictEqual(parsed.summary, "请选择架构方案");
   assert.strictEqual(parsed.options.length, 2);
   assert.strictEqual(parsed.options[0].recommended, true);
+
+  // 模拟 Gemini DOM 中 code-block 拼接 "JSONCopy code" + 尾随逗号
+  const noisyCodeBlock =
+    'JSONCopy code\n{"needsContinueOnly": false, "summary": "确认下一步", "options": [{"label": "继续实现", "reply": "请继续完成剩余模块", "recommended": true,}, {"label": "先看差异", "reply": "先展示改动 diff",}],}';
+  const parsedNoisy = GW.parseOptionAnalysisResponse(noisyCodeBlock);
+  assert.ok(parsedNoisy && parsedNoisy.options.length === 2);
+  assert.strictEqual(parsedNoisy.options[0].reply, "请继续完成剩余模块");
+
+  // 模拟正文含无关 {foo} 括号 + 真实 JSON 块 + 备选字段名 choices/title/content
+  const multiBrace =
+    '前文提到变量 {foo} 后输出分析：\n{"summary": "选择部署方式", "choices": [{"title": "Docker 部署", "content": "使用 Docker Compose 一键启动"}, {"title": "本地运行", "content": "直接本机 Node 启动"}]}';
+  const parsedMulti = GW.parseOptionAnalysisResponse(multiBrace);
+  assert.ok(parsedMulti && parsedMulti.options.length === 2);
+  assert.strictEqual(parsedMulti.options[0].label, "Docker 部署");
+  assert.strictEqual(parsedMulti.options[1].reply, "直接本机 Node 启动");
+
+  // 模拟直接返回顶层数组
+  const arrOnly = '[{"label":"确认通过","reply":"没问题，按这个方案推进"},{"label":"补充测试","reply":"请先补单测"}]';
+  const parsedArr = GW.parseOptionAnalysisResponse(arrOnly);
+  assert.ok(parsedArr && parsedArr.options.length === 2);
+
+  // 模拟字符串数组
+  const strArr = '{"options": ["按方案一继续", "先优化性能"]}';
+  const parsedStrArr = GW.parseOptionAnalysisResponse(strArr);
+  assert.ok(parsedStrArr && parsedStrArr.options.length === 2);
+  assert.strictEqual(parsedStrArr.options[0].reply, "按方案一继续");
 
   const contOnly = GW.parseOptionAnalysisResponse('{"needsContinueOnly": true, "summary": "等待继续", "options": []}');
   assert.strictEqual(contOnly.needsContinueOnly, true);

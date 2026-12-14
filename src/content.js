@@ -1044,6 +1044,27 @@
   let mountBarAdding = false;
   let composerResizeObserver = null;
   let observedAnchorEl = null;
+  let optionsTrayDismissed = false;
+
+  async function fillOptionIntoChatBox(replyText, label = "") {
+    const editor = findEditor();
+    if (!editor) {
+      updateMountBarStatus("未找到下方聊天输入框", "#f87171");
+      return false;
+    }
+    await writePromptWithOptionalMount(editor, String(replyText || ""), false);
+    runtime.lastUserEditAt = Date.now();
+    editor.focus();
+    moveCaretToEnd(editor);
+    const activeCount = getActiveMountToolNames().length;
+    updateMountBarStatus(
+      activeCount > 0
+        ? `✓ 已填入「${(label || "选项").slice(0, 14)}」，回车发送时自动挂载 ${activeCount} 个@`
+        : `✓ 已填入「${(label || "选项").slice(0, 14)}」，可直接修改或回车发送`,
+      "#4ade80"
+    );
+    return true;
+  }
 
   function updateMountBarStatus(msg, color = "#93c5fd") {
     if (!mountBarRefs || !mountBarRefs.statusText) return;
@@ -1051,9 +1072,21 @@
     mountBarRefs.statusText.style.color = color;
   }
 
+  function hasVisibleInlineOptions() {
+    return Boolean(
+      !optionsTrayDismissed &&
+        runtime.lastAnalyzedResult &&
+        Array.isArray(runtime.lastAnalyzedResult.options) &&
+        runtime.lastAnalyzedResult.options.length > 0
+    );
+  }
+
   function positionMountBar() {
     if (!mountBarRefs || !mountBarRefs.host) return;
-    if (runtime.isAnalyzerTab || !config.autoMountToolsEnabled) {
+    const shouldShow =
+      !runtime.isAnalyzerTab &&
+      (config.autoMountToolsEnabled || hasVisibleInlineOptions());
+    if (!shouldShow) {
       mountBarRefs.host.style.display = "none";
       return;
     }
@@ -1084,7 +1117,7 @@
       12,
       Math.round(window.innerHeight - rect.top + 8)
     )}px`;
-    mountBarRefs.host.style.maxWidth = `${Math.min(
+    mountBarRefs.host.style.width = `${Math.min(
       window.innerWidth - 24,
       Math.round(rect.width)
     )}px`;
@@ -1100,9 +1133,74 @@
     renderMountBar();
   }
 
+  function renderInlineOptionsTray() {
+    if (!mountBarRefs || !mountBarRefs.optionsTray) return;
+    const tray = mountBarRefs.optionsTray;
+    const listWrap = mountBarRefs.optionsList;
+    const summaryEl = mountBarRefs.optionsSummary;
+
+    if (!hasVisibleInlineOptions()) {
+      tray.style.display = "none";
+      return;
+    }
+
+    const res = runtime.lastAnalyzedResult;
+    tray.style.display = "flex";
+    const modelTag = (config.analyzerModelName || "Hydrogen").trim();
+    summaryEl.textContent = res.summary
+      ? `💡 ${modelTag} 建议：${res.summary}`
+      : `💡 ${modelTag} 提炼了 ${res.options.length} 个可选回答（点击填入下方聊天框）`;
+
+    while (listWrap.firstChild) listWrap.removeChild(listWrap.firstChild);
+
+    res.options.forEach((opt, idx) => {
+      const btn = h(
+        "div",
+        {
+          className: opt.recommended ? "opt-pill rec" : "opt-pill",
+          title: `点击填入下方聊天框：\n${opt.reply}`,
+          onClick: () => {
+            fillOptionIntoChatBox(opt.reply, opt.label);
+          }
+        },
+        h("span", { className: "opt-idx" }, String(idx + 1)),
+        h(
+          "div",
+          { className: "opt-texts" },
+          h(
+            "div",
+            { className: "opt-lbl" },
+            opt.label,
+            opt.recommended ? h("span", { className: "opt-rec" }, "推荐") : null
+          ),
+          h("div", { className: "opt-sub" }, opt.reply)
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            className: "opt-send-btn",
+            title: "直接发送此回答（含开启的@挂载）",
+            onClick: (e) => {
+              e.stopPropagation();
+              optionsTrayDismissed = true;
+              renderMountBar();
+              injectAndSendPrompt(opt.reply, `选答: ${opt.label}`);
+            }
+          },
+          "↗"
+        )
+      );
+      listWrap.appendChild(btn);
+    });
+  }
+
   function renderMountBar() {
     if (!mountBarRefs) return;
     positionMountBar();
+    renderInlineOptionsTray();
+
+    mountBarRefs.barRow.style.display = config.autoMountToolsEnabled ? "flex" : "none";
 
     const tools = normalizeMountTools(config.mountTools, config.autoMountToolsList);
     const chipsWrap = mountBarRefs.chipsWrap;
@@ -1110,11 +1208,7 @@
 
     if (!tools.length) {
       chipsWrap.appendChild(
-        h(
-          "span",
-          { className: "empty-tip" },
-          "点右侧 + 添加要自动挂载的 @工具"
-        )
+        h("span", { className: "empty-tip" }, "点右侧 + 添加要自动挂载的 @工具")
       );
     } else {
       tools.forEach((tool, idx) => {
@@ -1157,7 +1251,6 @@
     mountBarRefs.addInputWrap.style.display = mountBarAdding ? "inline-flex" : "none";
     mountBarRefs.addTriggerBtn.style.display = mountBarAdding ? "none" : "inline-flex";
 
-    // 右侧极简开关状态
     mountBarRefs.autoContBtn.className = config.autoContinueEnabled
       ? "ctrl-pill on"
       : "ctrl-pill";
@@ -1169,19 +1262,19 @@
       ? "ctrl-pill on-blue"
       : "ctrl-pill";
     mountBarRefs.optModeBtn.textContent = config.optionAnalyzerEnabled
-      ? "🧠选项弹窗:开"
-      : "🧠选项弹窗:关";
+      ? "🧠Hydrogen分析:开"
+      : "🧠Hydrogen分析:关";
 
     if (runtime.isAnalyzingOptions) {
-      mountBarRefs.analyzeNowBtn.textContent = "🧠 分析中...";
+      mountBarRefs.analyzeNowBtn.textContent = "🧠 Hydrogen分析中...";
       mountBarRefs.analyzeNowBtn.disabled = true;
     } else if (
+      optionsTrayDismissed &&
       runtime.lastAnalyzedResult &&
       runtime.lastAnalyzedResult.options &&
-      runtime.lastAnalyzedResult.options.length > 0 &&
-      runtime.lastAnalyzedSig === runtime.lastProcessedModelSig
+      runtime.lastAnalyzedResult.options.length > 0
     ) {
-      mountBarRefs.analyzeNowBtn.textContent = `💡 查看选项(${runtime.lastAnalyzedResult.options.length})`;
+      mountBarRefs.analyzeNowBtn.textContent = `💡 展开选项(${runtime.lastAnalyzedResult.options.length})`;
       mountBarRefs.analyzeNowBtn.disabled = false;
     } else {
       mountBarRefs.analyzeNowBtn.textContent = "🔍 分析选项";
@@ -1201,6 +1294,142 @@
     const style = document.createElement("style");
     style.textContent = `
       :host { all: initial; font-family: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif; }
+      .stack { display: flex; flex-direction: column; gap: 6px; width: 100%; }
+
+      /* 内联可选回答托盘（自动填充在对话框上方，点击填入下方聊天框） */
+      .options-tray {
+        display: none;
+        flex-direction: column;
+        gap: 6px;
+        padding: 8px 10px;
+        background: rgba(15, 23, 42, 0.94);
+        backdrop-filter: blur(14px);
+        border: 1px solid rgba(96, 165, 250, 0.45);
+        border-radius: 13px;
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+        color: #e2e8f0;
+      }
+      .tray-hdr {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .tray-summary {
+        font-size: 11.5px;
+        font-weight: 700;
+        color: #bae6fd;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        flex: 1;
+      }
+      .tray-actions { display: flex; gap: 4px; flex: 0 0 auto; }
+      .tray-btn {
+        padding: 2px 7px;
+        border-radius: 6px;
+        border: 1px solid rgba(148, 163, 184, 0.25);
+        background: rgba(30, 41, 59, 0.8);
+        color: #cbd5e1;
+        font-size: 10.5px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .tray-btn:hover { background: #334155; color: #fff; }
+      .opt-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+        gap: 6px;
+        max-height: 158px;
+        overflow-y: auto;
+      }
+      .opt-pill {
+        display: flex;
+        align-items: flex-start;
+        gap: 7px;
+        padding: 7px 9px;
+        border-radius: 10px;
+        border: 1px solid rgba(148, 163, 184, 0.24);
+        background: rgba(30, 41, 59, 0.72);
+        cursor: pointer;
+        transition: all 0.14s ease;
+        min-width: 0;
+      }
+      .opt-pill:hover {
+        border-color: #60a5fa;
+        background: rgba(37, 99, 235, 0.24);
+        transform: translateY(-1px);
+      }
+      .opt-pill.rec {
+        border-color: rgba(34, 197, 94, 0.52);
+        background: rgba(20, 83, 45, 0.24);
+      }
+      .opt-pill.rec:hover {
+        border-color: #4ade80;
+        background: rgba(21, 128, 61, 0.34);
+      }
+      .opt-idx {
+        width: 18px;
+        height: 18px;
+        border-radius: 5px;
+        background: rgba(15, 23, 42, 0.9);
+        color: #93c5fd;
+        font-size: 10.5px;
+        font-weight: 800;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex: 0 0 auto;
+        margin-top: 1px;
+      }
+      .opt-texts { flex: 1; min-width: 0; }
+      .opt-lbl {
+        font-size: 12px;
+        font-weight: 700;
+        color: #f8fafc;
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .opt-rec {
+        font-size: 9.5px;
+        padding: 0 5px;
+        border-radius: 999px;
+        background: rgba(21, 128, 61, 0.45);
+        border: 1px solid #22c55e;
+        color: #86efac;
+        flex: 0 0 auto;
+      }
+      .opt-sub {
+        font-size: 10.5px;
+        color: #94a3b8;
+        margin-top: 2px;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+        line-height: 1.35;
+      }
+      .opt-send-btn {
+        flex: 0 0 auto;
+        width: 22px;
+        height: 22px;
+        border-radius: 6px;
+        border: 1px solid rgba(148, 163, 184, 0.26);
+        background: rgba(15, 23, 42, 0.78);
+        color: #93c5fd;
+        font-size: 11px;
+        font-weight: 700;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .opt-send-btn:hover { background: #2563eb; border-color: #3b82f6; color: #fff; }
+
       .bar {
         display: flex;
         align-items: center;
@@ -1215,13 +1444,7 @@
         color: #e2e8f0;
         font-size: 11.5px;
       }
-      .bar-label {
-        font-size: 11px;
-        font-weight: 700;
-        color: #93c5fd;
-        white-space: nowrap;
-        padding-right: 2px;
-      }
+      .bar-label { font-size: 11px; font-weight: 700; color: #93c5fd; white-space: nowrap; padding-right: 2px; }
       .chips { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
       .empty-tip { font-size: 11px; color: #64748b; }
       .chip {
@@ -1246,14 +1469,7 @@
         box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.16);
       }
       .chip-dot { font-size: 10px; font-weight: 800; }
-      .chip-del {
-        margin-left: 2px;
-        opacity: 0.45;
-        font-size: 12px;
-        line-height: 1;
-        padding: 0 2px;
-        border-radius: 50%;
-      }
+      .chip-del { margin-left: 2px; opacity: 0.45; font-size: 12px; line-height: 1; padding: 0 2px; border-radius: 50%; }
       .chip-del:hover { opacity: 1; color: #fca5a5; background: rgba(239, 68, 68, 0.2); }
       .add-btn {
         display: inline-flex;
@@ -1298,6 +1514,60 @@
       .status-txt { font-size: 11px; color: #93c5fd; margin-left: auto; white-space: nowrap; }
     `;
 
+    // 上层：Hydrogen 可选回答内联托盘
+    const optionsSummary = h("div", { className: "tray-summary" }, "");
+    const optionsList = h("div", { className: "opt-grid" });
+    const optionsTray = h(
+      "div",
+      { className: "options-tray" },
+      h(
+        "div",
+        { className: "tray-hdr" },
+        optionsSummary,
+        h(
+          "div",
+          { className: "tray-actions" },
+          h(
+            "button",
+            {
+              type: "button",
+              className: "tray-btn",
+              title: "放大查看完整选项文本",
+              onClick: () => {
+                if (runtime.lastAnalyzedResult) openOptionModal(runtime.lastAnalyzedResult);
+              }
+            },
+            "🪟 放大"
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              className: "tray-btn",
+              title: "重新用 Hydrogen 分析当前回复",
+              onClick: () => triggerOptionAnalysisForLatestReply(true)
+            },
+            "🔄"
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              className: "tray-btn",
+              title: "收起选项栏",
+              onClick: () => {
+                optionsTrayDismissed = true;
+                renderMountBar();
+              }
+            },
+            "×"
+          )
+        )
+      ),
+      optionsList
+    );
+
+    // 下层：@挂载开关条
     const chipsWrap = h("div", { className: "chips" });
     const addInput = h("input", {
       type: "text",
@@ -1377,17 +1647,17 @@
       {
         type: "button",
         className: "ctrl-pill",
-        title: "回复完成时由独立后台会话分析可选回答并弹窗",
+        title: "回复完成时自动用 Hydrogen 独立会话分析可选回答并填充到上方 UI",
         onClick: async () => {
           const next = !config.optionAnalyzerEnabled;
           await chrome.storage.local.set({ optionAnalyzerEnabled: next });
           updateMountBarStatus(
-            next ? "已开启：独立会话分析选项弹窗" : "已关闭自动选项弹窗",
+            next ? "已开启：Hydrogen 自动分析选项" : "已关闭自动选项分析",
             next ? "#60a5fa" : "#94a3b8"
           );
         }
       },
-      "🧠选项弹窗:开"
+      "🧠Hydrogen分析:开"
     );
 
     const analyzeNowBtn = h(
@@ -1395,15 +1665,16 @@
       {
         type: "button",
         className: "ctrl-pill",
-        title: "使用独立后台会话分析当前最新回复的可选回答",
+        title: "使用 Hydrogen 独立后台会话分析当前最新回复的可选回答",
         onClick: () => {
           if (
+            optionsTrayDismissed &&
             runtime.lastAnalyzedResult &&
             runtime.lastAnalyzedResult.options &&
-            runtime.lastAnalyzedResult.options.length > 0 &&
-            runtime.lastAnalyzedSig === runtime.lastProcessedModelSig
+            runtime.lastAnalyzedResult.options.length > 0
           ) {
-            openOptionModal(runtime.lastAnalyzedResult);
+            optionsTrayDismissed = false;
+            renderMountBar();
             return;
           }
           triggerOptionAnalysisForLatestReply(true);
@@ -1414,7 +1685,7 @@
 
     const statusText = h("span", { className: "status-txt" }, "");
 
-    const bar = h(
+    const barRow = h(
       "div",
       { className: "bar" },
       h("span", { className: "bar-label" }, "@挂载"),
@@ -1428,12 +1699,18 @@
       statusText
     );
 
+    const stack = h("div", { className: "stack" }, optionsTray, barRow);
+
     shadow.appendChild(style);
-    shadow.appendChild(bar);
+    shadow.appendChild(stack);
     document.documentElement.appendChild(host);
 
     mountBarRefs = {
       host,
+      optionsTray,
+      optionsSummary,
+      optionsList,
+      barRow,
       chipsWrap,
       addTriggerBtn,
       addInputWrap,
@@ -1723,8 +2000,8 @@
         h(
           "div",
           { className: "tip-row" },
-          h("span", {}, "提示：按数字键 1~5 可快速选答，开启的 @工具 会自动挂载在最前方"),
-          h("span", {}, "点「填入」可先放到输入框修改")
+          h("span", {}, "提示：点击任意选项将直接填入下方聊天框，按数字键 1~5 快速填入"),
+          h("span", {}, "点右侧 ↗ 可直接发送")
         )
       )
     );
@@ -1738,7 +2015,6 @@
     shadow.appendChild(backdrop);
     document.documentElement.appendChild(host);
 
-    // 全局快捷键：弹窗打开时 Esc 关闭，1~5 快捷选择
     document.addEventListener("keydown", (e) => {
       if (!optionModalVisible) return;
       if (e.key === "Escape") {
@@ -1754,7 +2030,7 @@
         if (opts[idx]) {
           e.preventDefault();
           closeOptionModal();
-          injectAndSendPrompt(opts[idx].reply, `选答 #${idx + 1}`);
+          fillOptionIntoChatBox(opts[idx].reply, opts[idx].label);
         }
       }
     });
@@ -1769,7 +2045,7 @@
     }
     const refs = ensureOptionModalMounted();
     refs.summaryEl.textContent =
-      analysisResult.summary || "独立会话分析出以下可选回答，点击任意一项直接发送：";
+      analysisResult.summary || "独立 Hydrogen 会话分析出以下可选回答，点击填入下方聊天框：";
 
     while (refs.optListEl.firstChild) refs.optListEl.removeChild(refs.optListEl.firstChild);
 
@@ -1780,7 +2056,7 @@
           className: opt.recommended ? "opt-card rec" : "opt-card",
           onClick: () => {
             closeOptionModal();
-            injectAndSendPrompt(opt.reply, `选答: ${opt.label}`);
+            fillOptionIntoChatBox(opt.reply, opt.label);
           }
         },
         h(
@@ -1800,19 +2076,16 @@
           {
             type: "button",
             className: "fill-btn",
-            title: "填入输入框手动微调后再发",
-            onClick: async (e) => {
+            title: "不经修改直接发送（自动前置挂载已开启的@工具）",
+            onClick: (e) => {
               e.stopPropagation();
               closeOptionModal();
-              const editor = findEditor();
-              if (editor) {
-                await writePromptWithOptionalMount(editor, opt.reply, false);
-                runtime.lastUserEditAt = Date.now();
-                editor.focus();
-              }
+              optionsTrayDismissed = true;
+              renderMountBar();
+              injectAndSendPrompt(opt.reply, `选答: ${opt.label}`);
             }
           },
-          "填入"
+          "发送 ↗"
         )
       );
       refs.optListEl.appendChild(card);
@@ -1820,8 +2093,7 @@
 
     optionModalVisible = true;
     refs.host.style.display = "block";
-    setPhase("OPT_PICK", `已提炼 ${analysisResult.options.length} 个可选回答，等待你选择`);
-    playGentleChime();
+    setPhase("OPT_PICK", `已提炼 ${analysisResult.options.length} 个可选回答`);
   }
 
   function closeOptionModal() {
@@ -1842,49 +2114,48 @@
       return;
     }
 
+    const startUserTurns = runtime.userTurns;
+    const startModelTurns = runtime.modelTurns;
     const targetSig = hashSignature(runtime.modelTurns, scoped.full);
+    const modelName = (config.analyzerModelName || "Hydrogen").trim() || "Hydrogen";
+
     runtime.isAnalyzingOptions = true;
-    setPhase("ANALYZING", "独立后台会话正在分析可选回答...");
-    updateMountBarStatus("🧠 独立会话分析选项中...", "#60a5fa");
+    setPhase("ANALYZING", `${modelName} 独立会话正在分析可选回答...`);
+    updateMountBarStatus(`🧠 ${modelName} 独立会话分析选项中...`, "#60a5fa");
     renderMountBar();
 
     try {
       const res = await chrome.runtime.sendMessage({
         type: "ANALYZE_REPLY_OPTIONS",
-        replyText: replyText.slice(-3000)
+        replyText: replyText.slice(-3000),
+        modelName
       });
 
-      // 若分析期间用户已经发了新消息或产生了新回复，忽略过期结果
-      const curScoped = scanConversationContext(false);
-      const curSig = hashSignature(runtime.modelTurns, curScoped.full);
-      if (curSig !== targetSig) {
+      // 仅在分析期间实际发生了新提问或新回复时才丢弃旧结果，避免 DOM 轻微变动误丢结果
+      scanConversationContext(false);
+      if (
+        runtime.userTurns > startUserTurns ||
+        runtime.modelTurns > startModelTurns
+      ) {
         updateMountBarStatus("");
         return;
       }
 
       let result = res && res.ok && res.result ? res.result : null;
       if (!result) {
-        // 后台分析会话超时或出错时，尝试本地兜底提取
         result = extractLocalFallbackOptions(scoped);
-        if (!result && manualTrigger) {
-          updateMountBarStatus(
-            `分析失败: ${(res && res.error) || "请确认独立会话已登录"}`,
-            "#f87171"
-          );
+        if (!result) {
+          const errHint = (res && res.error) || "未返回有效 JSON 选项";
+          addLog("warn", `选项分析未提取到有效 JSON: ${errHint}`);
+          updateMountBarStatus(`分析未提取到选项: ${errHint.slice(0, 32)}`, "#fbbf24");
+          setPhase("IDLE", "守护就绪");
           return;
         }
-      }
-
-      if (!result) {
-        updateMountBarStatus("✓ 无需额外选项", "#94a3b8");
-        setPhase("IDLE", "守护就绪");
-        return;
       }
 
       runtime.lastAnalyzedSig = targetSig;
       runtime.lastAnalyzedResult = result;
 
-      // 如果独立会话判定回复仅仅是在等用户说「继续」，且开启了自动继续 -> 直接发「继续」！
       if (
         !manualTrigger &&
         result.needsContinueOnly &&
@@ -1892,34 +2163,40 @@
         !isUserTypingDraft()
       ) {
         const contText = (config.continueText || "继续").trim() || "继续";
-        updateMountBarStatus(`⏩ 识别为等待继续，自动发送「${contText}」`, "#4ade80");
+        updateMountBarStatus(`⏩ ${modelName} 判定等待继续，自动发送「${contText}」`, "#4ade80");
         const sent = await injectAndSendPrompt(contText, "自动继续");
         if (sent) runtime.autoContinueCount += 1;
         return;
       }
 
       if (Array.isArray(result.options) && result.options.length > 0) {
-        updateMountBarStatus(`💡 已分析出 ${result.options.length} 个选项`, "#4ade80");
-        if (manualTrigger || config.optionAnalyzerAutoPopup !== false) {
+        optionsTrayDismissed = false;
+        updateMountBarStatus(
+          `💡 ${modelName} 已填充 ${result.options.length} 个选项（点击填入聊天框）`,
+          "#4ade80"
+        );
+        setPhase("OPT_PICK", `已填充 ${result.options.length} 个可选回答`);
+        renderMountBar();
+        playGentleChime();
+
+        if (config.optionAnalyzerAutoPopup === true) {
           openOptionModal(result);
         }
         chrome.runtime.sendMessage({
           type: "NOTIFY_EVENT",
           priority: 1,
-          title: `有 ${result.options.length} 个可选回答待你选择`,
-          message: result.summary || "请切回 Gemini 页面点击选项继续。"
+          title: `${modelName} 已提炼 ${result.options.length} 个可选回答`,
+          message: result.summary || "已自动填充到输入框上方，点击即可填入聊天框。"
         });
       } else {
         updateMountBarStatus(
-          manualTrigger ? "当前回复无需进一步选择" : "✓ 本轮已完结",
+          manualTrigger ? `${modelName} 判定当前无需额外选项` : "✓ 本轮已完结",
           "#94a3b8"
         );
         setPhase("IDLE", "守护就绪");
       }
     } catch (err) {
-      if (manualTrigger) {
-        updateMountBarStatus("分析异常: " + String(err.message || err), "#f87171");
-      }
+      updateMountBarStatus("分析异常: " + String(err.message || err), "#f87171");
       setPhase("IDLE", "守护就绪");
     } finally {
       runtime.isAnalyzingOptions = false;
@@ -2051,12 +2328,134 @@
     }
   }
 
-  async function executeOptionAnalysisInAnalyzerTab(replyText) {
-    setAnalyzerBannerText("🧠 GeminiWatcher 独立分析会话：正在分析主对话选项...");
+  function findModelSwitcherButton() {
+    for (const sel of selList("modelSwitcherButton")) {
+      try {
+        const nodes = document.querySelectorAll(sel);
+        for (const el of nodes) {
+          if (el && isButtonActuallyVisible(el, true)) return el;
+        }
+      } catch (_) {}
+    }
+
+    // 启发式回退：查找带下拉菜单且文本含模型名的按钮（适配 Gemini 界面改版）
+    const modelNameRx =
+      /(hydrogen|neon|carbon|argon|flash|pro|ultra|auto|thinking|fast|gemini\s*\d|自动|快速|思考|深度)/i;
+    const btns = document.querySelectorAll(
+      'button[aria-haspopup="menu"], button[aria-haspopup="listbox"], button.mat-mdc-menu-trigger, bard-mode-switcher button, header button'
+    );
+    for (const btn of btns) {
+      if (!isButtonActuallyVisible(btn, true)) continue;
+      const txt = (btn.textContent || "").replace(/\s+/g, " ").trim();
+      if (txt.length >= 2 && txt.length <= 42 && modelNameRx.test(txt)) {
+        return btn;
+      }
+    }
+    return null;
+  }
+
+  async function ensureAnalyzerModelSelected(targetModel = "Hydrogen") {
+    const wanted = String(targetModel || "Hydrogen").trim();
+    if (!wanted) return { ok: false, modelUsed: "" };
+    const wantedLower = wanted.toLowerCase();
+
+    const trigger = findModelSwitcherButton();
+    if (!trigger) {
+      return { ok: false, modelUsed: "" };
+    }
+
+    const currentLabel = (trigger.textContent || "").replace(/\s+/g, " ").trim();
+    if (currentLabel.toLowerCase().includes(wantedLower)) {
+      return { ok: true, alreadySelected: true, modelUsed: currentLabel };
+    }
+
+    setAnalyzerBannerText(`🧠 正在切换独立分析会话模型至 ${wanted}...`);
+    triggerRobustButtonClick(trigger);
+
+    const menuDeadline = Date.now() + 2000;
+    let chosenOption = null;
+    while (Date.now() < menuDeadline && !chosenOption) {
+      await new Promise((r) => setTimeout(r, 120));
+      for (const sel of selList("modelMenuOption")) {
+        let items;
+        try {
+          items = document.querySelectorAll(sel);
+        } catch (_) {
+          continue;
+        }
+        for (const item of items) {
+          if (!isButtonActuallyVisible(item, true)) continue;
+          const txt = (item.textContent || "").replace(/\s+/g, " ").trim();
+          if (!txt || txt.length > 160) continue;
+          if (txt.toLowerCase().includes(wantedLower)) {
+            chosenOption = item;
+            break;
+          }
+        }
+        if (chosenOption) break;
+      }
+    }
+
+    if (chosenOption) {
+      triggerRobustButtonClick(chosenOption);
+      await new Promise((r) => setTimeout(r, 450));
+      const updatedLabel = (trigger.textContent || "").replace(/\s+/g, " ").trim();
+      return { ok: true, modelUsed: updatedLabel || wanted };
+    }
+
+    // 未找到目标项时按 Esc 收起菜单避免遮挡发送
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true })
+    );
+    await new Promise((r) => setTimeout(r, 150));
+    return { ok: false, modelUsed: currentLabel };
+  }
+
+  /**
+   * 精确从 Gemini 模型回复节点提取分析 JSON：
+   * 1. 优先直接读取代码块 (<pre><code> / <pre> / <code>)，彻底绕开 "JSON Copy code" 顶栏和思考块干扰
+   * 2. 回退读取剥离思考块后的完整正文与原始 textContent
+   */
+  function extractJsonFromModelElement(modelEl) {
+    if (!modelEl) return { parsed: null, rawText: "" };
+    const clone = modelEl.cloneNode(true);
+    const thoughtSel = selList("thoughts").join(", ");
+    if (thoughtSel) {
+      clone.querySelectorAll(thoughtSel).forEach((n) => n.remove());
+    }
+
+    // 1. 优先检查所有代码块（倒序，优先最新完整代码块）
+    const codeNodes = Array.from(clone.querySelectorAll("pre code, pre, code"));
+    for (let i = codeNodes.length - 1; i >= 0; i--) {
+      const codeTxt = (codeNodes[i].textContent || "").trim();
+      if (codeTxt.length < 10) continue;
+      const parsed = parseOptionAnalysisResponse(codeTxt);
+      if (parsed) return { parsed, rawText: codeTxt };
+    }
+
+    // 2. 检查剥离思考块后的 textContent 与 innerText
+    const cleanText = (clone.textContent || "").trim();
+    const parsedFromClean = parseOptionAnalysisResponse(cleanText);
+    if (parsedFromClean) return { parsed: parsedFromClean, rawText: cleanText };
+
+    const liveText = (modelEl.innerText || "").trim();
+    const parsedFromLive = parseOptionAnalysisResponse(liveText);
+    if (parsedFromLive) return { parsed: parsedFromLive, rawText: liveText };
+
+    return { parsed: null, rawText: cleanText || liveText };
+  }
+
+  async function executeOptionAnalysisInAnalyzerTab(replyText, modelName = "Hydrogen") {
+    const wantedModel = String(modelName || "Hydrogen").trim() || "Hydrogen";
     const editor = findEditor();
     if (!editor) {
       return { ok: false, error: "分析会话输入框未就绪" };
     }
+
+    // 1. 优先切换到 Hydrogen 模型再发起分析会话
+    const modelRes = await ensureAnalyzerModelSelected(wantedModel);
+    const activeModelTag = modelRes.modelUsed || wantedModel;
+    setAnalyzerBannerText(`🧠 ${activeModelTag} 独立分析会话：正在分析主对话选项...`);
 
     const beforeModels = queryModelElements().length;
     const prompt = buildOptionAnalysisPrompt(replyText);
@@ -2064,40 +2463,86 @@
     await setEditorTextBackgroundSafe(editor, prompt);
     const sent = await dispatchInternalSend(editor, true);
     if (!sent) {
-      setAnalyzerBannerText("🧠 GeminiWatcher 独立分析会话：发送失败");
+      setAnalyzerBannerText(`🧠 ${activeModelTag} 独立分析会话：发送失败`);
       return { ok: false, error: "分析会话未能触发发送" };
     }
 
-    // 等待新回复生成并稳定（最长 45 秒）
-    const deadline = Date.now() + 45000;
-    let lastText = "";
-    let stableSince = 0;
+    // 2. 等待新回复输出有效 JSON 并稳定（最长 60 秒；绝不在思考阶段过早失败退出）
+    const startAt = Date.now();
+    const deadline = startAt + 60000;
+    let lastRaw = "";
+    let rawStableSince = 0;
+    let lastParsedJsonStr = "";
+    let parsedStableSince = 0;
+    let lastBestParsed = null;
 
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 450));
       const models = queryModelElements();
       if (models.length <= beforeModels) continue;
 
-      const scoped = extractLatestScopedTexts(true);
-      const curText = (scoped.full || "").trim();
+      const lastModel = models[models.length - 1];
+      const { parsed, rawText } = extractJsonFromModelElement(lastModel);
       const generating = isStopButtonVisible(true);
+      const now = Date.now();
 
-      if (curText && curText === lastText && !generating) {
-        if (!stableSince) stableSince = Date.now();
-        if (Date.now() - stableSince >= 1100) {
-          const parsed = parseOptionAnalysisResponse(curText);
-          setAnalyzerBannerText("🧠 GeminiWatcher 独立分析会话（后台专用，已完成分析）");
-          if (parsed) return { ok: true, result: parsed };
-          return { ok: false, error: "未能从分析回复中解析出 JSON", raw: curText.slice(0, 300) };
-        }
+      if (rawText === lastRaw) {
+        if (!rawStableSince) rawStableSince = now;
       } else {
-        lastText = curText;
-        stableSince = 0;
+        lastRaw = rawText;
+        rawStableSince = 0;
+      }
+
+      if (parsed) {
+        lastBestParsed = parsed;
+        const pStr = JSON.stringify(parsed);
+        if (pStr === lastParsedJsonStr) {
+          if (!parsedStableSince) parsedStableSince = now;
+        } else {
+          lastParsedJsonStr = pStr;
+          parsedStableSince = now;
+        }
+
+        // 成功条件：JSON 已解析且（生成结束并稳定 0.9s，或含选项并连续 2.4s 不再变化）
+        if (
+          (!generating && now - parsedStableSince >= 900) ||
+          (parsed.options.length > 0 && now - parsedStableSince >= 2400)
+        ) {
+          setAnalyzerBannerText(
+            `🧠 ${activeModelTag} 独立分析会话（已完成，提炼 ${parsed.options.length} 个选项）`
+          );
+          return { ok: true, result: parsed, modelUsed: activeModelTag };
+        }
+      } else if (
+        !generating &&
+        rawText.length > 20 &&
+        now - startAt >= 4500 &&
+        rawStableSince &&
+        now - rawStableSince >= 6000
+      ) {
+        // 已经彻底停止生成 6 秒以上且仍然不是合法 JSON
+        setAnalyzerBannerText(`🧠 ${activeModelTag} 独立分析会话（未识别出有效 JSON）`);
+        return {
+          ok: false,
+          error: "未能从分析回复中解析出 JSON",
+          raw: rawText.slice(0, 320),
+          modelUsed: activeModelTag
+        };
       }
     }
 
-    setAnalyzerBannerText("🧠 GeminiWatcher 独立分析会话（分析超时，已待命）");
-    return { ok: false, error: "独立分析会话响应超时 (45s)" };
+    if (lastBestParsed) {
+      setAnalyzerBannerText(`🧠 ${activeModelTag} 独立分析会话（已完成）`);
+      return { ok: true, result: lastBestParsed, modelUsed: activeModelTag };
+    }
+
+    setAnalyzerBannerText(`🧠 ${activeModelTag} 独立分析会话（分析超时，已待命）`);
+    return {
+      ok: false,
+      error: "独立分析会话响应超时 (60s)",
+      raw: lastRaw.slice(0, 260),
+      modelUsed: activeModelTag
+    };
   }
 
   function enterAnalyzerMode() {
@@ -2452,7 +2897,13 @@
         runtime.upstreamLastChunkAt = Date.now();
         runtime.lastActivityAt = Date.now();
         clearSilenceTimer();
-        if (!runtime.isAnalyzerTab) setPhase("STREAMING", "模型正在生成...");
+        if (!runtime.isAnalyzerTab) {
+          runtime.lastAnalyzedResult = null;
+          optionsTrayDismissed = false;
+          closeOptionModal();
+          renderMountBar();
+          setPhase("STREAMING", "模型正在生成...");
+        }
         break;
 
       case "UPSTREAM_CHUNK":
@@ -2656,9 +3107,10 @@
 
       if (msg.action === "RUN_OPTION_ANALYSIS") {
         enterAnalyzerMode();
-        executeOptionAnalysisInAnalyzerTab(msg.replyText).then((res) =>
-          sendResponse(res)
-        );
+        executeOptionAnalysisInAnalyzerTab(
+          msg.replyText,
+          msg.modelName || config.analyzerModelName || "Hydrogen"
+        ).then((res) => sendResponse(res));
         return true;
       }
 

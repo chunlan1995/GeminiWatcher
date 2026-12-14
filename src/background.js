@@ -214,22 +214,33 @@ async function ensureAnalyzerTab(excludeTabId = null, forceReset = false) {
   return tab.id;
 }
 
-function runSeparateSessionAnalysis(replyText, callerTabId) {
+function runSeparateSessionAnalysis(replyText, callerTabId, preferredModel = "") {
   const job = analyzerLockPromise.then(async () => {
     try {
+      const cfg = await getConfig();
+      const modelName =
+        String(preferredModel || cfg.analyzerModelName || "Hydrogen").trim() ||
+        "Hydrogen";
       const targetId = await ensureAnalyzerTab(callerTabId, false);
       const resp = await chrome.tabs.sendMessage(targetId, {
         action: "RUN_OPTION_ANALYSIS",
-        replyText
+        replyText,
+        modelName
       });
       if (resp && resp.ok && resp.result) {
         analyzerUsageCount += 1;
         await persistSessionCache();
-        return { ok: true, result: resp.result, analyzerTabId: targetId };
+        return {
+          ok: true,
+          result: resp.result,
+          modelUsed: resp.modelUsed || modelName,
+          analyzerTabId: targetId
+        };
       }
       return {
         ok: false,
         error: (resp && resp.error) || "独立分析会话未返回有效 JSON",
+        raw: (resp && resp.raw) || "",
         analyzerTabId: targetId
       };
     } catch (err) {
