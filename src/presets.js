@@ -1,11 +1,11 @@
 /**
- * GeminiWatcher v2.4.0 Shared Core Logic
- * - 单会话 ID 独立绑定架构 (sessionConfigs[convId]): @挂载工具、自动继续、Hydrogen 分析、工具审批等严格按会话隔离，零跨会话污染
- * - 防“点点点 (...)”卡死自愈：空/占位文本识别 + 三级解卡阶梯 + 死锁新会话自动续接提示词构造
- * - 默认使用 Hydrogen 模型在独立会话中分析回复选项 + 超强健 JSON 扫描解析器
+ * GeminiWatcher v2.5.0 Shared Core Logic
+ * - 流状态驱动引擎 (evaluateStreamHealth): 真实监控会话本身的 Fetch/XHR 上游流，流活跃绝不误打断或重复发送
+ * - 单会话 ID 独立绑定架构 (sessionConfigs[convId]): @挂载工具、自动继续、Hydrogen 分析、工具审批严格按会话隔离
+ * - 防“点点点 (...)”卡死自愈 + 死锁一键新会话自动续接 + 超强健 JSON 扫描解析器
  */
 (() => {
-  const EXTENSION_VERSION = "2.4.0";
+  const EXTENSION_VERSION = "2.5.0";
 
   const GITHUB_DEFAULTS = {
     repo: "chunlan1995/GeminiWatcher",
@@ -187,16 +187,17 @@
     boundConvId: "",
     userTypingGuardEnabled: true,
     audioKeepAlive: true,
+    autoUnstickEnabled: true,
     autoReloadOnStall: true,
-    dotsStalledSec: 45,
-    stalledSec: 90,
+    dotsStalledSec: 75,
+    stalledSec: 120,
     toolStalledSec: 360,
     compactingStalledSec: 240,
     maxDeadlockStrikes: 2,
     autoMigrateOnDeadlock: false,
-    reloadCooldownSec: 25,
+    reloadCooldownSec: 30,
     hardFreezeSec: 60,
-    maxReloads: 4,
+    maxReloads: 3,
     notifyOnEvents: true,
     soundAlertEnabled: true,
 
@@ -210,7 +211,8 @@
     migratedV210Simple: true,
     migratedV220Hydrogen: true,
     migratedV230AntiStuck: true,
-    migratedV240PerSession: true
+    migratedV240PerSession: true,
+    migratedV250StreamEngine: true
   };
 
   function parseCommaTerms(raw) {
@@ -496,6 +498,24 @@
         knownMountToolNames: known,
         sessionConfigs,
         migratedV240PerSession: true
+      });
+    }
+
+    if (!existing.migratedV250StreamEngine) {
+      merged.autoUnstickEnabled =
+        typeof existing.autoUnstickEnabled === "boolean"
+          ? existing.autoUnstickEnabled
+          : true;
+      const oldDots = Number(existing.dotsStalledSec) || 0;
+      merged.dotsStalledSec = oldDots >= 60 ? oldDots : DEFAULT_CONFIG.dotsStalledSec;
+      const oldStall = Number(existing.stalledSec) || 0;
+      merged.stalledSec = oldStall >= 100 ? oldStall : DEFAULT_CONFIG.stalledSec;
+      merged.migratedV250StreamEngine = true;
+      Object.assign(patch, {
+        autoUnstickEnabled: merged.autoUnstickEnabled,
+        dotsStalledSec: merged.dotsStalledSec,
+        stalledSec: merged.stalledSec,
+        migratedV250StreamEngine: true
       });
     }
 
@@ -1126,6 +1146,229 @@
     return lines.filter(Boolean).join("\n\n");
   }
 
+  /**
+   * 确定性流健康状态机 (Stream-Driven Health & Turn Gate)：
+   * 统一裁决当前会话处于「流活跃 / 等待 / 异常 / 卡死 / 已完结可推进」，
+   * 保证：只要当前会话的 Fetch/XHR 上游流仍在收包、或思考/工具 RPC 仍活跃，绝对禁止触发自动推进或自动重发！
+   */
+  function evaluateStreamHealth(snap = {}) {
+    const activeStreams = Math.max(0, Number(snap.activeStreams) || 0);
+    const upstreamState = String(snap.upstreamState || "IDLE");
+    const streamBytes = Math.max(0, Number(snap.streamBytes) || 0);
+    const msSinceStreamStart = Number.isFinite(snap.msSinceStreamStart)
+      ? Math.max(0, snap.msSinceStreamStart)
+      : Number.MAX_SAFE_INTEGER;
+    const msSinceLastStreamByte = Number.isFinite(snap.msSinceLastStreamByte)
+      ? Math.max(0, snap.msSinceLastStreamByte)
+      : Number.MAX_SAFE_INTEGER;
+    const msSinceLastStreamEnd = Number.isFinite(snap.msSinceLastStreamEnd)
+      ? Math.max(0, snap.msSinceLastStreamEnd)
+      : Number.MAX_SAFE_INTEGER;
+    const msSinceLastDomProgress = Number.isFinite(snap.msSinceLastDomProgress)
+      ? Math.max(0, snap.msSinceLastDomProgress)
+      : Number.MAX_SAFE_INTEGER;
+    const msSinceLastThought = Number.isFinite(snap.msSinceLastThought)
+      ? Math.max(0, snap.msSinceLastThought)
+      : Number.MAX_SAFE_INTEGER;
+    const msSinceLastRpcActivity = Number.isFinite(snap.msSinceLastRpcActivity)
+      ? Math.max(0, snap.msSinceLastRpcActivity)
+      : Number.MAX_SAFE_INTEGER;
+
+    const stopButtonVisible = Boolean(snap.stopButtonVisible);
+    const spinnerVisible = Boolean(snap.spinnerVisible);
+    const hasRealModelText = Boolean(snap.hasRealModelText);
+    const hasPendingUserTurn = Boolean(snap.hasPendingUserTurn);
+    const hasPageError = Boolean(snap.hasPageError);
+    const isCompacting = Boolean(snap.isCompacting);
+    const awaitingReplyForTurn = Boolean(snap.awaitingReplyForTurn);
+    const userTurns = Math.max(0, Number(snap.userTurns) || 0);
+    const modelTurns = Math.max(0, Number(snap.modelTurns) || 0);
+
+    const dotsStalledSec = Math.max(20, Number(snap.dotsStalledSec) || 75);
+    const streamFrozenSec = Math.max(45, Number(snap.streamFrozenSec) || 120);
+    const toolStalledSec = Math.max(120, Number(snap.toolStalledSec) || 360);
+
+    if (isCompacting) {
+      return {
+        status: "COMPACTING",
+        allowAutoContinue: false,
+        allowOptionAnalyze: false,
+        shouldRecover: false,
+        silentSec: 0,
+        limitSec: 0,
+        recoveryReason: ""
+      };
+    }
+
+    const thinkingOrToolActive =
+      msSinceLastThought < 45000 ||
+      msSinceLastRpcActivity < 45000 ||
+      (spinnerVisible && hasRealModelText);
+
+    // 1. 当前会话的上游 Fetch / XHR 流正在打开：以真实流收包为第一事实依据！
+    if (activeStreams > 0) {
+      const limitSec = thinkingOrToolActive
+        ? toolStalledSec
+        : hasRealModelText
+        ? streamFrozenSec
+        : dotsStalledSec;
+
+      const silentMs = Math.min(
+        msSinceStreamStart,
+        msSinceLastStreamByte,
+        msSinceLastDomProgress,
+        msSinceLastThought
+      );
+      const silentSec = Math.floor(silentMs / 1000);
+
+      if (silentMs < limitSec * 1000) {
+        const bytesFlowing = streamBytes > 0 && msSinceLastStreamByte < 15000;
+        return {
+          status: bytesFlowing ? "STREAM_ALIVE" : "STREAM_WAITING",
+          allowAutoContinue: false,
+          allowOptionAnalyze: false,
+          shouldRecover: false,
+          silentSec,
+          limitSec,
+          recoveryReason: ""
+        };
+      }
+
+      return {
+        status: "STREAM_ZOMBIE",
+        allowAutoContinue: false,
+        allowOptionAnalyze: false,
+        shouldRecover: true,
+        silentSec,
+        limitSec,
+        recoveryReason: `上游流已打开但连续 ${silentSec}s 零字节且无正文进展`
+      };
+    }
+
+    // 2. 流 hook 未捕获但页面仍显示「停止」按钮（如刷新中途恢复）
+    if (stopButtonVisible) {
+      const limitSec = thinkingOrToolActive
+        ? toolStalledSec
+        : hasRealModelText
+        ? streamFrozenSec
+        : dotsStalledSec;
+
+      const silentMs = Math.min(
+        msSinceLastDomProgress,
+        msSinceLastThought,
+        msSinceLastRpcActivity
+      );
+      const silentSec = Math.floor(silentMs / 1000);
+
+      if (silentMs < limitSec * 1000) {
+        return {
+          status: "GENERATING",
+          allowAutoContinue: false,
+          allowOptionAnalyze: false,
+          shouldRecover: false,
+          silentSec,
+          limitSec,
+          recoveryReason: ""
+        };
+      }
+
+      return {
+        status: "UI_STALLED",
+        allowAutoContinue: false,
+        allowOptionAnalyze: false,
+        shouldRecover: true,
+        silentSec,
+        limitSec,
+        recoveryReason: `生成按钮持续显示但已连续 ${silentSec}s 无任何进展`
+      };
+    }
+
+    // 3. 上游流已彻底结束（activeStreams === 0 && !stopButtonVisible）
+    if (hasPageError || (upstreamState === "ERROR" && !hasRealModelText)) {
+      return {
+        status: "STREAM_ERROR",
+        allowAutoContinue: false,
+        allowOptionAnalyze: false,
+        shouldRecover: true,
+        silentSec: Math.floor(msSinceLastDomProgress / 1000),
+        limitSec: 0,
+        recoveryReason:
+          upstreamState === "ERROR"
+            ? "上游生成流返回异常且未产出正文"
+            : "页面出现系统错误提示且未产出正文"
+      };
+    }
+
+    // 4. 流已关闭且处于无正文 / 点点点挂起状态（给足稳定窗口，避免工具调用间隙误判）
+    const isEmptyOrPending =
+      hasPendingUserTurn ||
+      (modelTurns > 0 &&
+        !hasRealModelText &&
+        (spinnerVisible ||
+          upstreamState === "COMPLETED" ||
+          awaitingReplyForTurn ||
+          userTurns >= modelTurns));
+
+    if (isEmptyOrPending) {
+      const deadEmptySec = Math.min(
+        Math.max(25, Math.floor(dotsStalledSec / 2)),
+        45
+      );
+      const silentMs = Math.min(
+        msSinceLastDomProgress,
+        msSinceLastThought,
+        msSinceLastRpcActivity
+      );
+      const silentSec = Math.floor(silentMs / 1000);
+      const streamSettled = msSinceLastStreamEnd >= 5000;
+
+      if (silentSec >= deadEmptySec && streamSettled) {
+        return {
+          status: "DEAD_EMPTY",
+          allowAutoContinue: false,
+          allowOptionAnalyze: false,
+          shouldRecover: true,
+          silentSec,
+          limitSec: deadEmptySec,
+          recoveryReason: `上游流已关闭且连续 ${silentSec}s 停留在点点点/无正文`
+        };
+      }
+
+      return {
+        status: "WAITING_SETTLE",
+        allowAutoContinue: false,
+        allowOptionAnalyze: false,
+        shouldRecover: false,
+        silentSec,
+        limitSec: deadEmptySec,
+        recoveryReason: ""
+      };
+    }
+
+    // 5. 完全安静且存在真实有效正文 -> 允许自动继续判断与 Hydrogen 选项分析
+    if (hasRealModelText && !hasPendingUserTurn && !spinnerVisible && !hasPageError) {
+      return {
+        status: "IDLE_READY",
+        allowAutoContinue: true,
+        allowOptionAnalyze: true,
+        shouldRecover: false,
+        silentSec: 0,
+        limitSec: 0,
+        recoveryReason: ""
+      };
+    }
+
+    return {
+      status: "IDLE_EMPTY",
+      allowAutoContinue: false,
+      allowOptionAnalyze: false,
+      shouldRecover: false,
+      silentSec: 0,
+      limitSec: 0,
+      recoveryReason: ""
+    };
+  }
+
   globalThis.GW_SHARED = {
     EXTENSION_VERSION,
     GITHUB_DEFAULTS,
@@ -1163,6 +1406,7 @@
     isErrorBannerText,
     isModelReplySystemError,
     isEmptyOrDotsOnlyText,
-    buildDeadlockRescuePrompt
+    buildDeadlockRescuePrompt,
+    evaluateStreamHealth
   };
 })();

@@ -1,13 +1,12 @@
 /**
- * GeminiWatcher v2.4.0 Content Engine
+ * GeminiWatcher v2.5.0 Content Engine
  *
  * 两大运行角色：
  * A. 正常主对话模式：
- *    1. 单会话 ID 独立绑定 (sessionConfigs[conv:<id>])：@挂载工具、自动继续、Hydrogen 分析、工具审批等严格按单个会话隔离，绝不污染其他会话
- *    2. 输入框正上方悬浮 @挂载开关条：点击芯片即切换本会话开/关（绝不往框里塞文字），发送时自动把本会话开启的 @工具 挂载到消息最前方
- *    3. 独立 Hydrogen 会话选项分析 + 自动填充到输入框上方 UI（点击填入下方聊天框）
- *    4. 防“点点点 (...)”卡死自愈：真实正文/思考进度追踪 + 三级解卡阶梯 + 死锁一键换新会话自动续接
- *    5. 零卡顿扫描、工具弹窗自动审批 + 高危黑名单拦截、上下文压缩保护、防休眠与 GitHub 更新重载提示
+ *    1. 真实流驱动状态机：监听当前会话本身的 Fetch/XHR 上游流 (activeStreamIds / 实时字节收包 / 辅助 RPC)，流活跃绝不误打断或重复发送
+ *    2. 单会话 ID 独立绑定 (sessionConfigs[conv:<id>])：@挂载工具、自动继续、Hydrogen 分析、工具审批严格按单个会话隔离
+ *    3. 输入框正上方悬浮 @挂载开关条 + 实时流状态提示 + 独立 Hydrogen 会话选项分析自动填充 UI（点击填入下方聊天框）
+ *    4. 极简防卡死自愈：每回合至多自动恢复一次（优先原生「重试」或安全刷新，绝不自动重复发送消息），刷新仍卡死时一键换新会话自动续接
  *
  * B. 独立后台分析会话模式 (isAnalyzerTab = true)：
  *    接收主会话发来的最新回复 -> 切换至 Hydrogen 模型输出结构化可选回答 JSON -> 返回给主会话填充 UI
@@ -42,7 +41,8 @@
     isErrorBannerText,
     isModelReplySystemError,
     isEmptyOrDotsOnlyText,
-    buildDeadlockRescuePrompt
+    buildDeadlockRescuePrompt,
+    evaluateStreamHealth
   } = globalThis.GW_SHARED;
 
   let globalConfig = { ...DEFAULT_CONFIG };
@@ -56,6 +56,8 @@
   let activeRemoteRules = mergeRemoteRules(DEFAULT_REMOTE_RULES);
   let githubHasUpdate = false;
   let githubRemoteVersion = "";
+
+  const activeStreamIds = new Set();
 
   const runtime = {
     tabId: null,
@@ -74,7 +76,11 @@
     lastAutoApproveAt: 0,
 
     autoContinueCount: 0,
+    lastAutoContinueAt: 0,
+    lastAutoContinuedSig: "",
     lastProcessedModelSig: "",
+    lastStableReplySig: "",
+    lastStableReplySince: 0,
     lastAnalyzedSig: "",
     lastAnalyzedResult: null,
     isAnalyzingOptions: false,
@@ -92,7 +98,7 @@
     lastThoughtsAt: 0,
     lastThoughtsLength: 0,
 
-    // 防“点点点 (...)”卡死与死锁自愈状态
+    // 防卡死自愈与严格防重复重发状态
     awaitingReplyForTurn: false,
     localRetryCount: 0,
     reloadCount: 0,
@@ -100,6 +106,8 @@
     deadlockReason: "",
     lastStallProgressFp: "",
     lastSentPrompt: "",
+    turnRecoveryAttemptedKey: "",
+    lastHandledErrorSig: "",
     isHandlingStallLock: false,
     lastStallHandledAt: 0,
     lastReloadRequestedAt: 0,
@@ -107,9 +115,14 @@
     dotsWaitingSec: 0,
     hasAutoMigrated: false,
 
+    // 真实流式通道遥测（由 MAIN-world injected.js 透传）
+    activeStreams: 0,
+    streamStatus: "IDLE_EMPTY",
     upstreamState: "IDLE",
     upstreamStartAt: 0,
     upstreamLastChunkAt: 0,
+    upstreamLastEndAt: 0,
+    upstreamLastRpcAt: 0,
     upstreamBytes: 0,
 
     browserOnline: navigator.onLine,
@@ -435,6 +448,8 @@
     runtime.deadlockStrikes = 0;
     runtime.deadlockReason = "";
     runtime.lastStallProgressFp = "";
+    runtime.turnRecoveryAttemptedKey = "";
+    runtime.lastHandledErrorSig = "";
     runtime.dotsWaitingSec = 0;
     runtime.rescueBannerDismissed = false;
     runtime.hasAutoMigrated = false;
@@ -531,11 +546,22 @@
 
   function resetPerConversationRuntime() {
     clearSilenceTimer();
+    activeStreamIds.clear();
+    runtime.activeStreams = 0;
+    runtime.streamStatus = "IDLE_EMPTY";
+    runtime.upstreamState = "IDLE";
+    runtime.upstreamStartAt = 0;
+    runtime.upstreamLastChunkAt = 0;
+    runtime.upstreamLastEndAt = 0;
+    runtime.upstreamLastRpcAt = 0;
+    runtime.upstreamBytes = 0;
     runtime.lastProcessedModelSig = "";
+    runtime.lastStableReplySig = "";
+    runtime.lastStableReplySince = 0;
+    runtime.lastAutoContinuedSig = "";
     runtime.lastAnalyzedSig = "";
     runtime.lastAnalyzedResult = null;
     runtime.isAnalyzingOptions = false;
-    runtime.upstreamState = "IDLE";
     runtime.awaitingReplyForTurn = false;
     runtime.reloadCount = 0;
     runtime.lastThoughtsLength = 0;
@@ -1135,6 +1161,10 @@
     runtime.lastProgressAt = Date.now();
     runtime.lastActivityAt = Date.now();
     runtime.lastThoughtsLength = 0;
+    runtime.lastStableReplySig = "";
+    runtime.lastStableReplySince = 0;
+    runtime.turnRecoveryAttemptedKey = "";
+    runtime.lastHandledErrorSig = "";
     runtime.dotsWaitingSec = 0;
     runtime.rescueBannerDismissed = false;
   }
@@ -1143,8 +1173,8 @@
     if (runtime.isSendingLock) return false;
     runtime.isSendingLock = true;
     try {
-      if (isStopButtonVisible()) {
-        addLog("warn", "模型仍在生成，暂缓发送");
+      if (activeStreamIds.size > 0 || isStopButtonVisible()) {
+        addLog("warn", "当前会话流仍在运行中，禁止插队或重复发送");
         return false;
       }
       const editor = findEditor();
@@ -2685,9 +2715,15 @@
         !manualTrigger &&
         result.needsContinueOnly &&
         config.autoContinueEnabled &&
-        !isUserTypingDraft()
+        !isUserTypingDraft() &&
+        activeStreamIds.size === 0 &&
+        !isStopButtonVisible() &&
+        targetSig !== runtime.lastAutoContinuedSig &&
+        Date.now() - runtime.lastAutoContinueAt >= 10000
       ) {
         const contText = (config.continueText || "继续").trim() || "继续";
+        runtime.lastAutoContinuedSig = targetSig;
+        runtime.lastAutoContinueAt = Date.now();
         updateMountBarStatus(`⏩ ${modelName} 判定等待继续，自动发送「${contText}」`, "#4ade80");
         const sent = await injectAndSendPrompt(contText, "自动继续");
         if (sent) runtime.autoContinueCount += 1;
@@ -2749,30 +2785,50 @@
   function scheduleTurnEvaluation(customDelayMs) {
     if (runtime.isAnalyzerTab) return;
     if (!config.autoContinueEnabled && !config.optionAnalyzerEnabled) return;
-    const delay = Math.max(1500, Number(customDelayMs || config.silenceMs) || 2800);
+    // 只要当前会话流还开着或停止按钮可见，绝不排程推进判断
+    if (activeStreamIds.size > 0 || isStopButtonVisible()) {
+      clearSilenceTimer();
+      return;
+    }
+    const delay = Math.max(1600, Number(customDelayMs || config.silenceMs) || 2800);
     clearTimeout(silenceTimer);
     silenceTimer = setTimeout(evaluateCompletedReply, delay);
   }
 
   async function evaluateCompletedReply() {
-    if (runtime.isAnalyzerTab) return;
-    if (tryPerformFastAutoApproval()) return;
-    if (isStopButtonVisible() || runtime.upstreamState === "STREAMING") {
-      scheduleTurnEvaluation();
+    if (runtime.isAnalyzerTab || runtime.isSendingLock || runtime.isHandlingStallLock) {
       return;
     }
-    if (detectCompactionState().active) {
-      scheduleTurnEvaluation(4000);
+    if (tryPerformFastAutoApproval()) return;
+
+    const scoped = scanConversationContext(true);
+    const health = computeCurrentStreamHealth(scoped);
+    runtime.streamStatus = health.status;
+
+    // 铁律：必须流已彻底关闭、停止按钮消失、无加载动画、无压缩且存在真实有效正文才允许推进！
+    if (!health.allowAutoContinue) {
       return;
     }
 
-    const scoped = scanConversationContext(true);
     if (!scoped.full || runtime.modelTurns === 0 || runtime.userTurns > runtime.modelTurns) {
       return;
     }
 
     const sig = hashSignature(runtime.modelTurns, scoped.full);
     if (!sig || sig === runtime.lastProcessedModelSig) return;
+
+    // 1.5s 正文稳定二次确认：防止多步工具调用或分段渲染间隙误判回复已完成
+    const now = Date.now();
+    if (runtime.lastStableReplySig !== sig) {
+      runtime.lastStableReplySig = sig;
+      runtime.lastStableReplySince = now;
+      scheduleTurnEvaluation(1800);
+      return;
+    }
+    if (now - runtime.lastStableReplySince < 1400) {
+      scheduleTurnEvaluation(1600);
+      return;
+    }
 
     // 防误把报错提示当普通回复
     const hasRetry = Boolean(queryFirstByList(selList("retryButton")));
@@ -2798,16 +2854,28 @@
         setPhase("USER_TYPING", "你在输入中，已跳过自动发「继续」");
         return;
       }
+      // 防重复发送硬锁：同一回复签名绝不发第二次，且两次自动继续至少间隔 10s
+      if (
+        sig === runtime.lastAutoContinuedSig ||
+        Date.now() - runtime.lastAutoContinueAt < 10000
+      ) {
+        return;
+      }
+      if (activeStreamIds.size > 0 || isStopButtonVisible()) {
+        return;
+      }
       const contText = (config.continueText || "继续").trim() || "继续";
-      addLog("ok", `检测到回复要求继续 ("${contCheck.reason}") -> 自动发送「${contText}」`);
+      runtime.lastAutoContinuedSig = sig;
+      runtime.lastAutoContinueAt = Date.now();
+      addLog("ok", `流已完结且检测到要求继续 ("${contCheck.reason}") -> 自动发送「${contText}」`);
       updateMountBarStatus(`⏩ 检测到「${contCheck.reason}」，自动发送「${contText}」`, "#4ade80");
       const sent = await injectAndSendPrompt(contText, "自动继续");
       if (sent) runtime.autoContinueCount += 1;
       return;
     }
 
-    // 2. 非单纯“继续” -> 若开启独立会话选项分析，交由后台独立会话提炼选项并弹窗
-    if (config.optionAnalyzerEnabled) {
+    // 2. 非单纯“继续” -> 若开启独立会话选项分析，交由后台独立 Hydrogen 会话提炼选项
+    if (config.optionAnalyzerEnabled && health.allowOptionAnalyze) {
       await triggerOptionAnalysisForLatestReply(false);
     }
   }
@@ -3265,51 +3333,69 @@
     return "";
   }
 
-  function detectStuckDotsState(scoped) {
+  function computeCurrentStreamHealth(scoped) {
+    const now = Date.now();
     const full = String((scoped && scoped.full) || "");
-    const lastModelHasRealText = Boolean(
+    const hasRealModelText = Boolean(
       runtime.modelTurns > 0 && full && !isEmptyOrDotsOnlyText(full)
     );
-    const stopVis = isStopButtonVisible(false);
-    const spinnerVis = hasVisibleSpinnerInLastModel();
-    const thoughtsActive =
-      runtime.lastThoughtsAt > 0 && Date.now() - runtime.lastThoughtsAt < 35000;
-    const isActiveThinkingOrTool = thoughtsActive || (spinnerVis && lastModelHasRealText);
+    const stopButtonVisible = isStopButtonVisible(false);
+    const spinnerVisible = hasVisibleSpinnerInLastModel();
+    const isCompacting =
+      runtime.phase === "COMPACTING" ||
+      now < runtime.compactionGraceUntil ||
+      detectCompactionState().active;
 
-    if (runtime.userTurns > runtime.modelTurns) {
-      return {
-        isStuckDots: true,
-        isStreamingFrozen: false,
-        isActiveThinkingOrTool,
-        reason: "已发送消息但长期停留在加载点点点 / 无模型响应"
-      };
-    }
+    // 仅在流未活跃且停止按钮未显示时才检测页面报错横幅，避免误杀正在思考/流式输出的会话
+    const errText =
+      activeStreamIds.size === 0 && !stopButtonVisible
+        ? detectPageErrorBanner(scoped)
+        : "";
+    const errSig = errText ? `${runtime.userTurns}:${runtime.modelTurns}:${errText}` : "";
+    const hasNewPageError = Boolean(errText && errSig !== runtime.lastHandledErrorSig);
 
-    if (
-      runtime.modelTurns > 0 &&
-      !lastModelHasRealText &&
-      (stopVis ||
-        spinnerVis ||
-        runtime.upstreamState === "STREAMING" ||
-        runtime.awaitingReplyForTurn ||
-        runtime.userTurns >= runtime.modelTurns)
-    ) {
-      return {
-        isStuckDots: true,
-        isStreamingFrozen: false,
-        isActiveThinkingOrTool,
-        reason: "回复节点持续停留在点点点 (...)，无实际正文输出"
-      };
-    }
+    const health = evaluateStreamHealth({
+      activeStreams: activeStreamIds.size,
+      upstreamState: runtime.upstreamState,
+      streamBytes: runtime.upstreamBytes,
+      msSinceStreamStart: runtime.upstreamStartAt ? now - runtime.upstreamStartAt : Number.MAX_SAFE_INTEGER,
+      msSinceLastStreamByte: runtime.upstreamLastChunkAt ? now - runtime.upstreamLastChunkAt : Number.MAX_SAFE_INTEGER,
+      msSinceLastStreamEnd: runtime.upstreamLastEndAt ? now - runtime.upstreamLastEndAt : Number.MAX_SAFE_INTEGER,
+      msSinceLastDomProgress: runtime.lastProgressAt ? now - runtime.lastProgressAt : Number.MAX_SAFE_INTEGER,
+      msSinceLastThought: runtime.lastThoughtsAt ? now - runtime.lastThoughtsAt : Number.MAX_SAFE_INTEGER,
+      msSinceLastRpcActivity: runtime.upstreamLastRpcAt ? now - runtime.upstreamLastRpcAt : Number.MAX_SAFE_INTEGER,
+      stopButtonVisible,
+      spinnerVisible,
+      hasRealModelText,
+      hasPendingUserTurn: runtime.userTurns > runtime.modelTurns,
+      hasPageError: hasNewPageError,
+      isCompacting,
+      awaitingReplyForTurn: runtime.awaitingReplyForTurn,
+      userTurns: runtime.userTurns,
+      modelTurns: runtime.modelTurns,
+      dotsStalledSec: Number(config.dotsStalledSec) || 75,
+      streamFrozenSec: Number(config.stalledSec) || 120,
+      toolStalledSec: Number(config.toolStalledSec) || 360
+    });
 
-    const isStreamingFrozen = Boolean(
-      lastModelHasRealText && (stopVis || runtime.upstreamState === "STREAMING")
-    );
+    health.errText = errText;
+    health.errSig = errSig;
+    return health;
+  }
+
+  function detectStuckDotsState(scoped) {
+    const health = computeCurrentStreamHealth(scoped);
     return {
-      isStuckDots: false,
-      isStreamingFrozen,
-      isActiveThinkingOrTool,
-      reason: isStreamingFrozen ? "流式输出中途停滞" : ""
+      isStuckDots:
+        health.status === "STREAM_ZOMBIE" ||
+        health.status === "UI_STALLED" ||
+        health.status === "DEAD_EMPTY" ||
+        health.status === "STREAM_ERROR" ||
+        health.status === "WAITING_SETTLE",
+      isStreamingFrozen: health.status === "STREAM_ZOMBIE" || health.status === "UI_STALLED",
+      isActiveThinkingOrTool:
+        health.status === "STREAM_ALIVE" || health.status === "GENERATING",
+      reason: health.recoveryReason || ""
     };
   }
 
@@ -3351,7 +3437,7 @@
   function enterDeadlockState(reason) {
     runtime.deadlockReason =
       String(reason || "").trim() ||
-      "会话持续卡在点点点 (...)，原地重试与刷新后仍无法推进";
+      "会话持续无正文输出且自动恢复无效，已停止自动重试";
     runtime.rescueBannerDismissed = false;
     runtime.dotsWaitingSec = 0;
     setPhase("DEADLOCKED", runtime.deadlockReason);
@@ -3363,8 +3449,8 @@
       type: "NOTIFY_EVENT",
       priority: 2,
       forceNotify: true,
-      title: "🚑 Gemini 会话疑似卡死（刷新仍停留在点点点）",
-      message: `${runtime.deadlockReason}\n已停止无效刷新，请点击输入框上方「一键新会话自动续接」。`
+      title: "🚑 Gemini 会话疑似卡死，已停止自动重试",
+      message: `${runtime.deadlockReason}\n请点击输入框上方「一键新会话自动续接」或手动重试。`
     });
 
     if (config.autoMigrateOnDeadlock === true && !runtime.hasAutoMigrated) {
@@ -3378,10 +3464,14 @@
   }
 
   /**
-   * 三级防卡死自愈引擎：
-   * Stage 1：停止当前卡顿生成 + 原地点击「重试」或重新发送最后一条请求
-   * Stage 2：记录进度指纹并执行网络探测安全刷新（携带恢复快照）
-   * Stage 3：零进展次数达到上限 / 刷新仍卡死 -> 死锁熔断，弹出救援横幅一键开启干净新会话续接
+   * 零重复发送自愈引擎 (v2.5.0 重构)：
+   * - 自动模式 (manualForce=false)：
+   *   1. 严格锁定每个回合至多自动干预 1 次（turnRecoveryAttemptedKey），彻底杜绝反复重发循环！
+   *   2. 绝不自动向聊天框重复插入/发送用户提问！
+   *      优先仅点击 Gemini 原生「重试」按钮；若无原生重试按钮且开启自动刷新，执行一次网络探测安全刷新；
+   *      若仍无进展或再次卡死，立即熔断进入 DEADLOCKED 弹出救援横幅交由用户一键换新会话续接。
+   * - 手动模式 (manualForce=true，用户主动点击「立即解卡 / 停止并重发」)：
+   *   停止当前卡顿 -> 优先点击原生重试，若无重试按钮则重发最后一条请求。
    */
   async function handleStuckOrError(reason, opts = {}) {
     if (runtime.isAnalyzerTab) return { ok: false, skipped: "analyzer" };
@@ -3391,6 +3481,9 @@
 
     const manualForce = Boolean(opts.manualForce);
     if (!manualForce) {
+      if (config.autoUnstickEnabled === false) {
+        return { ok: false, skipped: "autoUnstick_disabled" };
+      }
       if (runtime.phase === "COMPACTING" || Date.now() < runtime.compactionGraceUntil) {
         return { ok: false, skipped: "compacting" };
       }
@@ -3402,7 +3495,7 @@
       ) {
         return { ok: false, skipped: `protected_${runtime.phase}` };
       }
-      if (Date.now() - runtime.lastStallHandledAt < 6000) {
+      if (Date.now() - runtime.lastStallHandledAt < 12000) {
         return { ok: false, skipped: "debounce" };
       }
     }
@@ -3414,34 +3507,22 @@
     try {
       const scoped = scanConversationContext(true);
       const fp = computeProgressFingerprint(scoped);
-      const maxStrikes = Math.max(1, Number(config.maxDeadlockStrikes) || 2);
+      const lastPromptPreview = (getLastUserPromptText() || "").slice(0, 48);
+      const turnKey = `${runtime.convId || currentSessionKey}:${runtime.userTurns}:${lastPromptPreview}`;
 
-      // ===== Stage 1: 原地停止并重试 / 重发 =====
-      if (opts.forceStage1 || runtime.localRetryCount < 1) {
-        runtime.localRetryCount += 1;
-        runtime.lastStallProgressFp = fp;
-        setPhase("RECOVERING", "正在停止卡顿并尝试原地重试...");
-        updateMountBarStatus("🛠️ 检测到点点点卡顿，正在停止并原地重试...", "#fb923c");
-        addLog("warn", `Stage 1 原地解卡: ${reason}`);
+      if (opts.errSig) {
+        runtime.lastHandledErrorSig = opts.errSig;
+      }
+
+      // ===== 手动模式：用户明确点击「立即解卡 / 停止并重发」=====
+      if (manualForce) {
+        setPhase("RECOVERING", "正在按你的指令停止并重试...");
+        updateMountBarStatus("🛠️ 正在停止当前生成并触发重试...", "#fb923c");
+        addLog("warn", `手动解卡: ${reason}`);
 
         if (isStopButtonVisible(false)) {
           await tryClickStopButton();
-          await new Promise((r) => setTimeout(r, 1600));
-        }
-
-        // 若停止瞬间模型刚好刷出了真实正文，则无需重试
-        const afterStop = scanConversationContext(true);
-        if (
-          !opts.forceStage1 &&
-          afterStop.full &&
-          !isEmptyOrDotsOnlyText(afterStop.full) &&
-          !isModelReplySystemError(afterStop.full, Boolean(findRetryButton()))
-        ) {
-          resetStallTrackingState(true);
-          setPhase("IDLE", "停止后已恢复正文");
-          updateMountBarStatus("✓ 检测到正文已恢复", "#4ade80");
-          scheduleTurnEvaluation(1500);
-          return { ok: true, stage: 1, recovered: true };
+          await new Promise((r) => setTimeout(r, 1500));
         }
 
         const retryBtn = findRetryButton();
@@ -3450,49 +3531,64 @@
           runtime.lastProgressAt = Date.now();
           runtime.awaitingReplyForTurn = true;
           runtime.dotsWaitingSec = 0;
-          setPhase("STREAMING", "已点击原地重试，等待首字输出...");
-          updateMountBarStatus("🔄 已触发原地「重试」，等待首字输出...", "#fbbf24");
-          addLog("ok", "Stage 1 已点击 Gemini 重试按钮");
-          return { ok: true, stage: 1, method: "retry_button" };
+          setPhase("STREAMING", "已点击原生重试，等待流响应...");
+          updateMountBarStatus("🔄 已触发原生「重试」，等待流响应...", "#fbbf24");
+          return { ok: true, stage: 1, method: "manual_retry_button" };
         }
 
         const lastPrompt = getLastUserPromptText();
         if (lastPrompt) {
-          const sent = await injectAndSendPrompt(lastPrompt, "防卡死重发");
+          const sent = await injectAndSendPrompt(lastPrompt, "手动重发");
           if (sent) {
-            updateMountBarStatus("🔄 已重新发送最后一条请求，等待回复...", "#fbbf24");
-            addLog("ok", "Stage 1 已重新发送最后一条用户请求");
-            return { ok: true, stage: 1, method: "resend_prompt" };
+            updateMountBarStatus("🔄 已手动重发最后一条请求，等待回复...", "#fbbf24");
+            return { ok: true, stage: 1, method: "manual_resend_prompt" };
           }
         }
-      }
-
-      // ===== Stage 2: 进度指纹比对 + 死锁判定 + 安全刷新 =====
-      if (fp === runtime.lastStallProgressFp || opts.fromPostReload) {
-        runtime.deadlockStrikes += 1;
-      } else {
-        runtime.lastStallProgressFp = fp;
-        runtime.deadlockStrikes = Math.max(runtime.deadlockStrikes, 1);
-      }
-
-      if (
-        runtime.deadlockStrikes >= maxStrikes ||
-        runtime.reloadCount >= Number(config.maxReloads || 4)
-      ) {
-        enterDeadlockState(
-          `${reason}（连续 ${runtime.deadlockStrikes} 轮零进展，原地重试与刷新均无法推进）`
-        );
+        enterDeadlockState("手动重试未找到可发送内容，建议直接一键换新会话续接");
         return { ok: true, stage: 3, deadlocked: true };
       }
 
-      if (config.autoReloadOnStall && runtime.convId) {
-        if (Date.now() - runtime.lastReloadRequestedAt < 15000) {
+      // ===== 自动模式：每回合严格至多干预 1 次，绝不重复发送用户消息 =====
+      if (runtime.turnRecoveryAttemptedKey === turnKey) {
+        enterDeadlockState(`${reason}（本回合已自动尝试恢复一次但仍无进展，已熔断防反复重发）`);
+        return { ok: true, stage: 3, deadlocked: true };
+      }
+      runtime.turnRecoveryAttemptedKey = turnKey;
+      runtime.lastStallProgressFp = fp;
+
+      // 优先检查是否有 Gemini 原生「重试」按钮（无重复气泡风险）
+      if (activeStreamIds.size === 0 && !isStopButtonVisible(false)) {
+        const retryBtn = findRetryButton();
+        if (retryBtn) {
+          setPhase("RECOVERING", "检测到流中断，正在点击原生「重试」...");
+          updateMountBarStatus("🔄 流已中断，已自动点击原生「重试」（仅此 1 次）", "#fbbf24");
+          triggerRobustButtonClick(retryBtn);
+          runtime.lastProgressAt = Date.now();
+          runtime.awaitingReplyForTurn = true;
+          runtime.dotsWaitingSec = 0;
+          addLog("ok", `自动恢复：已点击原生重试按钮 (${reason})`);
+          return { ok: true, stage: 1, method: "auto_retry_button" };
+        }
+      }
+
+      // 若是僵尸流且允许安全刷新：先停掉卡死流并做 1 次带快照的安全刷新（绝不重复发新消息）
+      if (
+        config.autoReloadOnStall &&
+        runtime.convId &&
+        runtime.reloadCount < Number(config.maxReloads || 3)
+      ) {
+        if (Date.now() - runtime.lastReloadRequestedAt < 20000) {
           return { ok: false, skipped: "reload_recent" };
         }
+        if (isStopButtonVisible(false)) {
+          await tryClickStopButton();
+          await new Promise((r) => setTimeout(r, 800));
+        }
         runtime.lastReloadRequestedAt = Date.now();
-        setPhase("RECOVERING", "原地重试无效，正在执行安全刷新...");
-        updateMountBarStatus("🔄 原地重试无进展，正在网络探测并安全刷新...", "#fb923c");
-        addLog("warn", `Stage 2 请求安全刷新 (strikes=${runtime.deadlockStrikes})`);
+        runtime.deadlockStrikes += 1;
+        setPhase("RECOVERING", "正在执行网络探测与安全刷新...");
+        updateMountBarStatus("🔄 上游流长期无响应，正在安全刷新恢复...", "#fb923c");
+        addLog("warn", `自动恢复：请求安全刷新 (${reason})`);
 
         const res = await chrome.runtime.sendMessage({
           type: "REQUEST_SAFE_RELOAD",
@@ -3512,8 +3608,8 @@
         }
       }
 
-      // 未开启自动刷新，或尚在未保存的 /app 新页面，直接弹出救援横幅
-      enterDeadlockState(`${reason}（当前会话无法通过原地重试恢复）`);
+      // 未开启自动刷新 / 无 convId / 达到刷新上限 -> 熔断弹出救援横幅，绝不盲目重发
+      enterDeadlockState(`${reason}（已停止自动重试，请按需一键换新会话续接）`);
       return { ok: true, stage: 3, deadlocked: true };
     } catch (err) {
       addLog("error", `解卡流程异常: ${String(err && err.message ? err.message : err)}`);
@@ -3731,6 +3827,9 @@
       deadlockStrikes: runtime.deadlockStrikes,
       deadlockReason: runtime.deadlockReason,
       dotsWaitingSec: runtime.dotsWaitingSec,
+      activeStreams: activeStreamIds.size,
+      streamStatus: runtime.streamStatus,
+      upstreamBytes: runtime.upstreamBytes,
       convId: runtime.convId,
       userCount: runtime.userTurns,
       modelCount: runtime.modelTurns,
@@ -3969,61 +4068,106 @@
     const data = event.data;
     if (!data || data.source !== "GEMINI_WATCHER_NET") return;
 
+    // 跨会话流事件隔离：如果切换到了另一个会话，忽略旧会话残留的流回调
+    const curConv = runtime.convId || extractConversationId();
+    if (data.convId && curConv && data.convId !== curConv) {
+      if (data.reqId) activeStreamIds.delete(data.reqId);
+      runtime.activeStreams = activeStreamIds.size;
+      return;
+    }
+
+    const now = Date.now();
     switch (data.type) {
       case "UPSTREAM_START":
+        if (data.reqId) activeStreamIds.add(data.reqId);
+        runtime.activeStreams = activeStreamIds.size;
         runtime.upstreamState = "STREAMING";
-        runtime.upstreamStartAt = Date.now();
-        runtime.upstreamLastChunkAt = Date.now();
-        runtime.lastActivityAt = Date.now();
-        if (runtime.phase !== "RECOVERING") {
-          runtime.lastProgressAt = Date.now();
-        }
+        runtime.upstreamStartAt = now;
+        runtime.upstreamLastChunkAt = now;
+        runtime.upstreamBytes = 0;
+        runtime.lastActivityAt = now;
+        runtime.lastProgressAt = now;
         runtime.awaitingReplyForTurn = true;
         clearSilenceTimer();
         if (!runtime.isAnalyzerTab) {
           runtime.lastAnalyzedResult = null;
           optionsTrayDismissed = false;
           closeOptionModal();
-          renderMountBar();
           if (runtime.phase !== "RECOVERING") {
-            setPhase("STREAMING", "模型正在生成...");
+            setPhase("STREAMING", "已连接会话流，等待首包...");
           }
+          renderMountBar();
         }
         break;
 
+      case "UPSTREAM_HEADERS":
+        if (data.reqId) activeStreamIds.add(data.reqId);
+        runtime.activeStreams = activeStreamIds.size;
+        runtime.lastActivityAt = now;
+        break;
+
       case "UPSTREAM_CHUNK":
+        if (data.reqId) activeStreamIds.add(data.reqId);
+        runtime.activeStreams = activeStreamIds.size;
         runtime.upstreamState = "STREAMING";
-        runtime.upstreamLastChunkAt = Date.now();
-        runtime.upstreamBytes = data.totalBytes || runtime.upstreamBytes;
+        runtime.upstreamBytes = Math.max(
+          runtime.upstreamBytes,
+          Number(data.totalBytes) || 0
+        );
         if ((data.deltaBytes || 0) > 0) {
-          runtime.lastActivityAt = Date.now();
-          runtime.lastProgressAt = Date.now();
+          runtime.upstreamLastChunkAt = now;
+          runtime.lastActivityAt = now;
+          runtime.lastProgressAt = now;
+          if (runtime.dotsWaitingSec > 0) {
+            runtime.dotsWaitingSec = 0;
+          }
+          if (
+            runtime.phase === "STUCK_DOTS" ||
+            runtime.phase === "RECOVERING" ||
+            runtime.phase === "DEADLOCKED"
+          ) {
+            setPhase("STREAMING", "会话流恢复收包中...");
+          }
         }
         clearSilenceTimer();
         break;
 
+      case "UPSTREAM_RPC_ACTIVITY":
+        runtime.upstreamLastRpcAt = now;
+        runtime.lastActivityAt = now;
+        break;
+
       case "UPSTREAM_END":
-        if ((data.activeStreams || 0) > 0) break;
+        if (data.reqId) activeStreamIds.delete(data.reqId);
+        runtime.activeStreams = activeStreamIds.size;
+        if (activeStreamIds.size > 0 || (data.activeStreams || 0) > 0) break;
         runtime.upstreamState = "COMPLETED";
-        runtime.lastActivityAt = Date.now();
+        runtime.upstreamLastEndAt = now;
+        runtime.lastActivityAt = now;
         if (!runtime.isAnalyzerTab) {
           scheduleFastApprovalCheck(200);
-          scheduleTurnEvaluation();
+          scheduleTurnEvaluation(2200);
         }
         break;
 
       case "UPSTREAM_ERROR":
+        if (data.reqId) activeStreamIds.delete(data.reqId);
+        runtime.activeStreams = activeStreamIds.size;
         if (data.isChatStream !== false) {
           runtime.upstreamState = "ERROR";
+          runtime.upstreamLastEndAt = now;
           if (!runtime.isAnalyzerTab) {
-            addLog("warn", `上游流异常 (${data.status || data.error || "ERR"})`);
+            addLog("warn", `当前会话流异常 (${data.status || data.reason || "ERR"})`);
           }
         }
         break;
 
       case "UPSTREAM_ABORT":
-        if ((data.activeStreams || 0) > 0) break;
-        runtime.upstreamState = "IDLE";
+        if (data.reqId) activeStreamIds.delete(data.reqId);
+        runtime.activeStreams = activeStreamIds.size;
+        if (activeStreamIds.size > 0 || (data.activeStreams || 0) > 0) break;
+        runtime.upstreamState = "ABORTED";
+        runtime.upstreamLastEndAt = now;
         break;
     }
   });
@@ -4058,7 +4202,10 @@
         mutationThrottleTimer = null;
         if (runtime.isAnalyzerTab) return;
         positionMountBar();
-        if (isStopButtonVisible()) {
+
+        // 流仍打开或停止按钮仍可见时，绝不提前排程推进评估！
+        if (activeStreamIds.size > 0 || isStopButtonVisible()) {
+          clearSilenceTimer();
           if (
             runtime.phase !== "STREAMING" &&
             runtime.phase !== "COMPACTING" &&
@@ -4068,12 +4215,14 @@
           ) {
             setPhase("STREAMING", "模型输出中...");
           }
-          scheduleTurnEvaluation();
-        } else if (
+          return;
+        }
+
+        if (
           runtime.phase === "STREAMING" ||
           runtime.upstreamState === "COMPLETED"
         ) {
-          scheduleTurnEvaluation();
+          scheduleTurnEvaluation(2200);
         }
       }, 300);
     });
@@ -4120,67 +4269,69 @@
           runtime.phase !== "ANALYZING" &&
           Date.now() >= runtime.compactionGraceUntil
         ) {
-          // 1. 系统报错横幅或模型报错卡片 -> 立即进入三级解卡流程
-          const errBanner = detectPageErrorBanner(scoped);
-          if (errBanner) {
-            handleStuckOrError(`检测到页面报错: ${errBanner}`, {});
-          } else {
-            // 2. 防“点点点 (...)”无正文输出 & 流式冻结看门狗
-            const stuck = detectStuckDotsState(scoped);
-            const elapsedSec = Math.max(
-              0,
-              Math.floor((Date.now() - runtime.lastProgressAt) / 1000)
-            );
+          const health = computeCurrentStreamHealth(scoped);
+          runtime.streamStatus = health.status;
 
-            if (stuck.isStuckDots) {
-              const limitSec = stuck.isActiveThinkingOrTool
-                ? Math.max(60, Number(config.toolStalledSec) || 360)
-                : Math.max(15, Number(config.dotsStalledSec) || 45);
-              runtime.dotsWaitingSec = elapsedSec;
-
-              if (elapsedSec >= limitSec) {
-                handleStuckOrError(
-                  `${stuck.reason}（已卡顿 ${elapsedSec}s 无正文输出）`,
-                  {}
-                );
-              } else if (elapsedSec >= 12 && !stuck.isActiveThinkingOrTool) {
-                if (runtime.phase !== "STUCK_DOTS" && runtime.phase !== "RECOVERING") {
-                  setPhase("STUCK_DOTS", `点点点无输出 ${elapsedSec}/${limitSec}s`);
-                }
-                updateMountBarStatus(
-                  `⏳ 点点点无输出 ${elapsedSec}/${limitSec}s（超时自动解卡）`,
-                  "#fb923c"
-                );
-                renderMountBar();
+          if (health.status === "STREAM_ALIVE") {
+            runtime.dotsWaitingSec = 0;
+            const kb = (runtime.upstreamBytes / 1024).toFixed(1);
+            if (runtime.phase !== "STREAMING") setPhase("STREAMING", `流活跃 (${kb}KB)`);
+            updateMountBarStatus(`📡 会话流活跃 (${kb}KB)`, "#38bdf8");
+          } else if (health.status === "STREAM_WAITING" || health.status === "GENERATING") {
+            runtime.dotsWaitingSec = health.silentSec >= 20 ? health.silentSec : 0;
+            if (health.silentSec >= 20) {
+              updateMountBarStatus(
+                `📡 等待流输出 ${health.silentSec}/${health.limitSec}s`,
+                "#fbbf24"
+              );
+              renderMountBar();
+            } else if (activeStreamIds.size > 0) {
+              updateMountBarStatus(`📡 流已连接，等待响应 (${health.silentSec}s)`, "#93c5fd");
+            }
+          } else if (health.status === "WAITING_SETTLE") {
+            runtime.dotsWaitingSec = health.silentSec >= 15 ? health.silentSec : 0;
+            if (health.silentSec >= 15) {
+              if (runtime.phase !== "STUCK_DOTS" && runtime.phase !== "RECOVERING") {
+                setPhase("STUCK_DOTS", `流已闭无正文 ${health.silentSec}/${health.limitSec}s`);
               }
-            } else if (stuck.isStreamingFrozen) {
-              const limitSec = stuck.isActiveThinkingOrTool
-                ? Math.max(60, Number(config.toolStalledSec) || 360)
-                : Math.max(30, Number(config.stalledSec) || 90);
-              runtime.dotsWaitingSec = 0;
-              if (elapsedSec >= limitSec) {
-                handleStuckOrError(`生成流中途冻结（已停滞 ${elapsedSec}s）`, {});
-              }
+              updateMountBarStatus(
+                `⏳ 流已闭且无正文 ${health.silentSec}/${health.limitSec}s`,
+                "#fb923c"
+              );
+              renderMountBar();
+            }
+          } else if (health.shouldRecover) {
+            runtime.dotsWaitingSec = Math.max(20, health.silentSec || 20);
+            if (config.autoUnstickEnabled !== false) {
+              handleStuckOrError(health.recoveryReason, {
+                errSig: health.errSig || ""
+              });
             } else {
-              if (runtime.dotsWaitingSec > 0 || runtime.phase === "STUCK_DOTS") {
-                runtime.dotsWaitingSec = 0;
-                if (runtime.phase === "STUCK_DOTS") {
-                  setPhase("IDLE", "守护就绪");
-                }
-                renderMountBar();
+              if (runtime.phase !== "STUCK_DOTS") {
+                setPhase("STUCK_DOTS", health.recoveryReason);
+              }
+              updateMountBarStatus(
+                `⚠️ ${health.recoveryReason.slice(0, 28)}（点左侧解卡）`,
+                "#fb923c"
+              );
+              renderMountBar();
+            }
+          } else if (health.status === "IDLE_READY" || health.status === "IDLE_EMPTY") {
+            if (runtime.dotsWaitingSec > 0 || runtime.phase === "STUCK_DOTS" || runtime.phase === "STREAMING") {
+              runtime.dotsWaitingSec = 0;
+              if (runtime.phase === "STUCK_DOTS" || runtime.phase === "STREAMING") {
+                setPhase("IDLE", "守护就绪");
+              }
+              updateMountBarStatus("");
+              renderMountBar();
+            }
+            if (health.allowAutoContinue && !silenceTimer) {
+              const sig = hashSignature(runtime.modelTurns, scoped.full);
+              if (sig && sig !== runtime.lastProcessedModelSig) {
+                scheduleTurnEvaluation(1800);
               }
             }
           }
-        }
-
-        // 过期 STREAMING 校准
-        if (
-          runtime.upstreamState === "STREAMING" &&
-          !isStopButtonVisible() &&
-          Date.now() - Math.max(runtime.upstreamLastChunkAt, runtime.upstreamStartAt) > 18000
-        ) {
-          runtime.upstreamState = "COMPLETED";
-          scheduleTurnEvaluation(1500);
         }
 
         renderHud();

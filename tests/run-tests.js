@@ -252,20 +252,23 @@ test("buildDeadlockRescuePrompt constructs clean continuation prompt with contex
   assert.ok(prompt.includes("继续更新路由并补单测"));
 });
 
-test("migrateConfig populates v2.3.0 anti-stuck defaults for upgrading users", () => {
+test("migrateConfig populates v2.3.0-v2.5.0 anti-stuck & stream defaults for upgrading users", () => {
   const { config, patch } = GW.migrateConfig({
     migratedV210Simple: true,
     migratedV220Hydrogen: true
   });
-  assert.strictEqual(config.dotsStalledSec, 45);
+  assert.strictEqual(config.dotsStalledSec, 75);
+  assert.strictEqual(config.stalledSec, 120);
+  assert.strictEqual(config.autoUnstickEnabled, true);
   assert.strictEqual(config.maxDeadlockStrikes, 2);
   assert.strictEqual(config.autoMigrateOnDeadlock, false);
   assert.strictEqual(config.migratedV230AntiStuck, true);
-  assert.strictEqual(patch.dotsStalledSec, 45);
-  assert.strictEqual(patch.migratedV230AntiStuck, true);
+  assert.strictEqual(config.migratedV250StreamEngine, true);
+  assert.strictEqual(patch.dotsStalledSec, 75);
+  assert.strictEqual(patch.migratedV250StreamEngine, true);
 });
 
-test("injected.js does not tee fetch streams via response.clone()", () => {
+test("injected.js tracks fetch streams via getReader() without response.clone() backpressure", () => {
   const injectedCode = fs
     .readFileSync(path.join(ROOT, "src/injected.js"), "utf8")
     .replace(/\/\*[\s\S]*?\*\//g, "")
@@ -275,6 +278,123 @@ test("injected.js does not tee fetch streams via response.clone()", () => {
     false,
     "injected.js must not call response.clone() on fetch streams"
   );
+  assert.strictEqual(
+    injectedCode.includes("getReader"),
+    true,
+    "injected.js must wrap response.body.getReader() to monitor live fetch stream chunks & end"
+  );
+  assert.strictEqual(
+    injectedCode.includes("UPSTREAM_CHUNK"),
+    true,
+    "injected.js must emit UPSTREAM_CHUNK events"
+  );
+  assert.strictEqual(
+    injectedCode.includes("UPSTREAM_END"),
+    true,
+    "injected.js must emit UPSTREAM_END events"
+  );
+});
+
+test("evaluateStreamHealth NEVER interrupts or auto-continues while fetch/XHR stream is actively receiving bytes", () => {
+  const alive = GW.evaluateStreamHealth({
+    activeStreams: 1,
+    upstreamState: "STREAMING",
+    streamBytes: 18400,
+    msSinceStreamStart: 120000,
+    msSinceLastStreamByte: 3000,
+    msSinceLastDomProgress: 95000, // 隐藏思考中，DOM 正文 95 秒未增长但流仍在收包！
+    msSinceLastThought: 95000,
+    msSinceLastRpcActivity: 95000,
+    stopButtonVisible: true,
+    spinnerVisible: true,
+    hasRealModelText: false,
+    hasPendingUserTurn: true,
+    dotsStalledSec: 75
+  });
+  assert.strictEqual(alive.status, "STREAM_ALIVE");
+  assert.strictEqual(alive.shouldRecover, false);
+  assert.strictEqual(alive.allowAutoContinue, false);
+  assert.strictEqual(alive.allowOptionAnalyze, false);
+});
+
+test("evaluateStreamHealth waits patiently when RPC or thoughts are active during tool calls", () => {
+  const toolWait = GW.evaluateStreamHealth({
+    activeStreams: 1,
+    upstreamState: "STREAMING",
+    streamBytes: 0,
+    msSinceStreamStart: 100000,
+    msSinceLastStreamByte: 100000,
+    msSinceLastDomProgress: 100000,
+    msSinceLastThought: 100000,
+    msSinceLastRpcActivity: 12000, // MCP/工具 RPC 12秒前活跃 -> 超时放宽至 toolStalledSec (360s)
+    stopButtonVisible: true,
+    spinnerVisible: true,
+    hasRealModelText: false,
+    dotsStalledSec: 75,
+    toolStalledSec: 360
+  });
+  assert.strictEqual(toolWait.status, "STREAM_WAITING");
+  assert.strictEqual(toolWait.shouldRecover, false);
+  assert.strictEqual(toolWait.limitSec, 360);
+});
+
+test("evaluateStreamHealth flags zombie open stream only after sustained zero bytes & zero DOM progress", () => {
+  const zombie = GW.evaluateStreamHealth({
+    activeStreams: 1,
+    upstreamState: "STREAMING",
+    streamBytes: 0,
+    msSinceStreamStart: 85000,
+    msSinceLastStreamByte: 85000,
+    msSinceLastDomProgress: 85000,
+    msSinceLastThought: 85000,
+    msSinceLastRpcActivity: 85000,
+    stopButtonVisible: true,
+    hasRealModelText: false,
+    dotsStalledSec: 75
+  });
+  assert.strictEqual(zombie.status, "STREAM_ZOMBIE");
+  assert.strictEqual(zombie.shouldRecover, true);
+  assert.strictEqual(zombie.allowAutoContinue, false);
+});
+
+test("evaluateStreamHealth allows auto-continue ONLY when stream is closed, stop hidden, no spinner, and real reply exists", () => {
+  const ready = GW.evaluateStreamHealth({
+    activeStreams: 0,
+    upstreamState: "COMPLETED",
+    msSinceLastStreamEnd: 6000,
+    stopButtonVisible: false,
+    spinnerVisible: false,
+    hasRealModelText: true,
+    hasPendingUserTurn: false,
+    hasPageError: false,
+    isCompacting: false,
+    userTurns: 3,
+    modelTurns: 3
+  });
+  assert.strictEqual(ready.status, "IDLE_READY");
+  assert.strictEqual(ready.allowAutoContinue, true);
+  assert.strictEqual(ready.allowOptionAnalyze, true);
+  assert.strictEqual(ready.shouldRecover, false);
+
+  // 流已彻底关闭且停留在空/点点点超过稳定阈值 -> DEAD_EMPTY
+  const deadEmpty = GW.evaluateStreamHealth({
+    activeStreams: 0,
+    upstreamState: "COMPLETED",
+    msSinceLastStreamEnd: 10000,
+    msSinceLastDomProgress: 42000,
+    msSinceLastThought: 42000,
+    msSinceLastRpcActivity: 42000,
+    stopButtonVisible: false,
+    spinnerVisible: true,
+    hasRealModelText: false,
+    hasPendingUserTurn: true,
+    userTurns: 4,
+    modelTurns: 3,
+    dotsStalledSec: 75
+  });
+  assert.strictEqual(deadEmpty.status, "DEAD_EMPTY");
+  assert.strictEqual(deadEmpty.shouldRecover, true);
+  assert.strictEqual(deadEmpty.allowAutoContinue, false);
 });
 
 test("per-session config binding isolates mountTools & switches strictly by conversation ID", () => {

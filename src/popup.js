@@ -299,8 +299,9 @@ function buildSessionPatchFromForm() {
 function buildGlobalPatchFromForm() {
   const dotsVal = Number(document.getElementById("dotsStalledSec").value);
   return {
+    autoUnstickEnabled: document.getElementById("autoUnstickEnabled").checked,
     dotsStalledSec:
-      Number.isFinite(dotsVal) && dotsVal >= 15 ? Math.min(300, dotsVal) : 45,
+      Number.isFinite(dotsVal) && dotsVal >= 20 ? Math.min(300, dotsVal) : 75,
     autoReloadOnStall: document.getElementById("autoReloadOnStall").checked,
     autoMigrateOnDeadlock: document.getElementById("autoMigrateOnDeadlock").checked,
     userTypingGuardEnabled: document.getElementById("userTypingGuardEnabled").checked,
@@ -406,7 +407,7 @@ function hydrateSessionFormFields() {
 }
 
 function renderGitHubStatus(upd, rulesCache) {
-  const curVer = chrome.runtime.getManifest().version || "2.4.0";
+  const curVer = chrome.runtime.getManifest().version || "2.5.0";
   const strip = document.getElementById("updateStrip");
   const topBtn = document.getElementById("openUpdaterTopBtn");
   const sysBadge = document.getElementById("sysUpdateBadge");
@@ -441,7 +442,7 @@ function renderGitHubStatus(upd, rulesCache) {
 function loadGlobalAndStorage() {
   isHydrating = true;
   document.getElementById("versionTag").textContent = `v${
-    chrome.runtime.getManifest().version || "2.4.0"
+    chrome.runtime.getManifest().version || "2.5.0"
   }`;
 
   chrome.storage.local.get(null, (raw) => {
@@ -456,8 +457,10 @@ function loadGlobalAndStorage() {
       ? cfg.knownMountToolNames
       : [];
 
+    document.getElementById("autoUnstickEnabled").checked =
+      cfg.autoUnstickEnabled !== false;
     document.getElementById("dotsStalledSec").value =
-      Number(cfg.dotsStalledSec) >= 15 ? Number(cfg.dotsStalledSec) : 45;
+      Number(cfg.dotsStalledSec) >= 20 ? Number(cfg.dotsStalledSec) : 75;
     document.getElementById("autoReloadOnStall").checked =
       cfg.autoReloadOnStall !== false;
     document.getElementById("autoMigrateOnDeadlock").checked = Boolean(
@@ -566,9 +569,13 @@ async function pollLiveStatus() {
           const activeMountCnt = sCfg
             ? sCfg.mountTools.filter((m) => m.enabled).length
             : 0;
+          const streamTag =
+            (t.activeStreams || 0) > 0
+              ? ` · 流${((t.upstreamBytes || 0) / 1024).toFixed(1)}KB`
+              : "";
           sub.textContent = s.isAnalyzer
             ? `Tab#${s.tabId} · 后台选项分析专用`
-            : `${t.phase || "IDLE"} · ${tok} · @${activeMountCnt} · ${
+            : `${t.phase || "IDLE"}${streamTag} · ${tok} · @${activeMountCnt} · ${
                 s.convId ? s.convId.slice(0, 6) : "草稿"
               }`;
           meta.append(title, sub);
@@ -733,6 +740,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Tab 2: 全局级开关（保存至全局顶层配置）
   [
+    "autoUnstickEnabled",
     "autoReloadOnStall",
     "autoMigrateOnDeadlock",
     "userTypingGuardEnabled",

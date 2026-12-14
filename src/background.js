@@ -1,5 +1,5 @@
 /**
- * GeminiWatcher v2.4.0 Background Service Worker
+ * GeminiWatcher v2.5.0 Background Service Worker
  * 职责：
  * 1. 单会话 ID 独立绑定会话列表与草稿清理 + 工具栏实时状态徽章
  * 2. 独立后台 Hydrogen 分析会话调度 (Separate-Session Option Analyzer)
