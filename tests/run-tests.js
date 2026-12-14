@@ -277,5 +277,93 @@ test("injected.js does not tee fetch streams via response.clone()", () => {
   );
 });
 
+test("per-session config binding isolates mountTools & switches strictly by conversation ID", () => {
+  const keyA = GW.makeSessionKey("convA123", 10);
+  const keyB = GW.makeSessionKey("convB456", 11);
+  assert.strictEqual(keyA, "conv:convA123");
+  assert.strictEqual(keyB, "conv:convB456");
+
+  let map = {};
+  map = GW.upsertSessionConfig(
+    map,
+    keyA,
+    {
+      mountTools: [{ name: "GitHub MCP Server", enabled: true }],
+      autoContinueEnabled: true,
+      optionAnalyzerEnabled: true,
+      autoApproveTools: true
+    },
+    { convId: "convA123", title: "Coding Chat" }
+  );
+
+  const cfgA = JSON.parse(JSON.stringify(GW.extractSessionConfig(map, keyA)));
+  const cfgB = JSON.parse(JSON.stringify(GW.extractSessionConfig(map, keyB)));
+
+  assert.strictEqual(cfgA.mountTools.length, 1);
+  assert.strictEqual(cfgA.mountTools[0].name, "GitHub MCP Server");
+  assert.strictEqual(cfgA.autoContinueEnabled, true);
+  assert.strictEqual(cfgA.optionAnalyzerEnabled, true);
+  assert.strictEqual(cfgA.autoApproveTools, true);
+
+  // 会话 B 必须完全隔离，零污染
+  assert.strictEqual(cfgB.mountTools.length, 0);
+  assert.strictEqual(cfgB.autoContinueEnabled, false);
+  assert.strictEqual(cfgB.optionAnalyzerEnabled, false);
+  assert.strictEqual(cfgB.autoApproveTools, false);
+
+  // resolveEffectiveConfig 仅应用目标会话字段 + 保留全局设置
+  const effB = GW.resolveEffectiveConfig({ dotsStalledSec: 60, autoContinueEnabled: true }, cfgB);
+  assert.strictEqual(effB.dotsStalledSec, 60);
+  assert.strictEqual(effB.autoContinueEnabled, false);
+  assert.strictEqual(effB.mountTools.length, 0);
+});
+
+test("promoteDraftSessionConfig promotes draft tab config to new convId without overwriting existing conv", () => {
+  const draftKey = GW.makeSessionKey("", 42);
+  let map = GW.upsertSessionConfig({}, draftKey, {
+    mountTools: [{ name: "Google Drive", enabled: true }],
+    autoContinueEnabled: true
+  });
+
+  const { sessionConfigs: afterNew, promoted } = GW.promoteDraftSessionConfig(
+    map,
+    42,
+    "newConv789",
+    "New Chat"
+  );
+  assert.strictEqual(promoted, true);
+  assert.strictEqual(draftKey in afterNew, false);
+  const newCfg = GW.extractSessionConfig(afterNew, "conv:newConv789");
+  assert.strictEqual(newCfg.mountTools.length, 1);
+  assert.strictEqual(newCfg.mountTools[0].name, "Google Drive");
+  assert.strictEqual(newCfg.autoContinueEnabled, true);
+
+  // 若目标会话已存在，草稿提升绝不覆盖目标会话配置
+  let map2 = GW.upsertSessionConfig(afterNew, draftKey, {
+    mountTools: [{ name: "OtherTool", enabled: true }]
+  });
+  const { sessionConfigs: afterExisting, promoted: promoted2 } =
+    GW.promoteDraftSessionConfig(map2, 42, "newConv789", "Existing");
+  assert.strictEqual(promoted2, false);
+  assert.strictEqual(
+    GW.extractSessionConfig(afterExisting, "conv:newConv789").mountTools[0].name,
+    "Google Drive"
+  );
+});
+
+test("migrateConfig v2.4.0 moves legacy mountTools into knownMountToolNames without polluting sessions", () => {
+  const { config, patch } = GW.migrateConfig({
+    migratedV210Simple: true,
+    migratedV220Hydrogen: true,
+    migratedV230AntiStuck: true,
+    mountTools: [{ name: "GitHub MCP Server", enabled: true }]
+  });
+  const known = JSON.parse(JSON.stringify(config.knownMountToolNames));
+  assert.deepStrictEqual(known, ["GitHub MCP Server"]);
+  assert.strictEqual(config.migratedV240PerSession, true);
+  assert.strictEqual(patch.migratedV240PerSession, true);
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(config.sessionConfigs)), {});
+});
+
 console.log(`\nResult: ${passed} passed, ${failed} failed\n`);
 process.exit(failed > 0 ? 1 : 0);

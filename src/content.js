@@ -1,12 +1,12 @@
 /**
- * GeminiWatcher v2.3.0 Content Engine
+ * GeminiWatcher v2.4.0 Content Engine
  *
  * 两大运行角色：
  * A. 正常主对话模式：
- *    1. 输入框正上方悬浮 @挂载开关条：点击芯片即切换开/关（绝不往框里塞文字），发送时自动把开启的 @工具 挂载到消息最前方
- *    2. 极简智能自动推进：仅在回复要求用户输入「继续」时自动发送「继续」
+ *    1. 单会话 ID 独立绑定 (sessionConfigs[conv:<id>])：@挂载工具、自动继续、Hydrogen 分析、工具审批等严格按单个会话隔离，绝不污染其他会话
+ *    2. 输入框正上方悬浮 @挂载开关条：点击芯片即切换本会话开/关（绝不往框里塞文字），发送时自动把本会话开启的 @工具 挂载到消息最前方
  *    3. 独立 Hydrogen 会话选项分析 + 自动填充到输入框上方 UI（点击填入下方聊天框）
- *    4. 防“点点点 (...)”卡死自愈：真实正文/思考进度追踪 + 三级解卡阶梯（停止重试 -> 网络探测安全刷新 -> 死锁熔断 + 一键开启新会话自动续接）
+ *    4. 防“点点点 (...)”卡死自愈：真实正文/思考进度追踪 + 三级解卡阶梯 + 死锁一键换新会话自动续接
  *    5. 零卡顿扫描、工具弹窗自动审批 + 高危黑名单拦截、上下文压缩保护、防休眠与 GitHub 更新重载提示
  *
  * B. 独立后台分析会话模式 (isAnalyzerTab = true)：
@@ -17,9 +17,18 @@
   window.__GEMINI_WATCHER_CONTENT_ACTIVE__ = true;
 
   const {
+    SESSION_SCOPED_KEYS,
+    DEFAULT_SESSION_CONFIG,
     DEFAULT_CONFIG,
     DEFAULT_REMOTE_RULES,
     DEFAULT_CONTINUE_TRIGGER_KEYWORDS,
+    makeSessionKey,
+    pickSessionFields,
+    extractSessionConfig,
+    mergeKnownToolNames,
+    upsertSessionConfig,
+    promoteDraftSessionConfig,
+    resolveEffectiveConfig,
     migrateConfig,
     mergeRemoteRules,
     normalizeMountTools,
@@ -36,13 +45,21 @@
     buildDeadlockRescuePrompt
   } = globalThis.GW_SHARED;
 
-  let config = { ...DEFAULT_CONFIG };
+  let globalConfig = { ...DEFAULT_CONFIG };
+  let allSessionConfigs = {};
+  let knownMountToolNames = [];
+  let currentSessionKey = makeSessionKey(
+    (location.pathname.match(/\/app\/([a-zA-Z0-9_-]+)/) || [])[1] || "",
+    null
+  );
+  let config = resolveEffectiveConfig(globalConfig, DEFAULT_SESSION_CONFIG);
   let activeRemoteRules = mergeRemoteRules(DEFAULT_REMOTE_RULES);
   let githubHasUpdate = false;
   let githubRemoteVersion = "";
 
   const runtime = {
     tabId: null,
+    sessionKey: currentSessionKey,
     isAnalyzerTab: false,
     // IDLE | STREAMING | THINKING | COMPACTING | ANALYZING | OPT_PICK | SENDING | WAIT_APPROVAL | USER_TYPING | STUCK_DOTS | RECOVERING | DEADLOCKED
     phase: "IDLE",
@@ -424,40 +441,176 @@
     if (resetDeadline) runtime.lastProgressAt = Date.now();
   }
 
-  function scanConversationContext(forceDeep = false) {
-    const currentId = extractConversationId();
+  function getCleanPageTitle() {
+    return (
+      String(document.title || "")
+        .replace(/\s*[-–—|]\s*Google Gemini.*$/i, "")
+        .trim() || ""
+    );
+  }
+
+  function refreshEffectiveConfigForCurrentSession() {
+    const convId = runtime.convId || extractConversationId();
+    currentSessionKey = makeSessionKey(convId, runtime.tabId);
+    runtime.sessionKey = currentSessionKey;
+    const sessionCfg = extractSessionConfig(allSessionConfigs, currentSessionKey);
+    config = resolveEffectiveConfig(globalConfig, sessionCfg);
+  }
+
+  async function saveCurrentSessionPatch(patch, extraToolsForKnown = null) {
+    const convId = runtime.convId || extractConversationId();
+    currentSessionKey = makeSessionKey(convId, runtime.tabId);
+    runtime.sessionKey = currentSessionKey;
+
+    let latestStored = {};
+    try {
+      latestStored = await chrome.storage.local.get([
+        "sessionConfigs",
+        "knownMountToolNames"
+      ]);
+    } catch (_) {}
+
+    const baseMap =
+      (latestStored && latestStored.sessionConfigs) || allSessionConfigs || {};
+    const nextMap = upsertSessionConfig(baseMap, currentSessionKey, patch, {
+      convId,
+      title: getCleanPageTitle()
+    });
+
+    const baseKnown =
+      (latestStored && latestStored.knownMountToolNames) || knownMountToolNames || [];
+    const nextKnown =
+      extraToolsForKnown !== null
+        ? mergeKnownToolNames(baseKnown, extraToolsForKnown)
+        : patch && Array.isArray(patch.mountTools)
+        ? mergeKnownToolNames(baseKnown, patch.mountTools)
+        : baseKnown;
+
+    allSessionConfigs = nextMap;
+    knownMountToolNames = nextKnown;
+    refreshEffectiveConfigForCurrentSession();
+
+    try {
+      await chrome.storage.local.set({
+        sessionConfigs: nextMap,
+        knownMountToolNames: nextKnown
+      });
+    } catch (_) {}
+
+    renderMountBar();
+    renderHud();
+    sendHeartbeat();
+  }
+
+  let draftPromoteInFlight = false;
+  async function promoteDraftToConvIfNeeded(newConvId) {
+    if (!newConvId || draftPromoteInFlight || !runtime.tabId) return;
+    const draftKey = makeSessionKey("", runtime.tabId);
+    if (!allSessionConfigs || !allSessionConfigs[draftKey]) return;
+    draftPromoteInFlight = true;
+    try {
+      const stored = await chrome.storage.local.get("sessionConfigs");
+      const latestMap = (stored && stored.sessionConfigs) || allSessionConfigs || {};
+      const { sessionConfigs: nextMap } = promoteDraftSessionConfig(
+        latestMap,
+        runtime.tabId,
+        newConvId,
+        getCleanPageTitle()
+      );
+      allSessionConfigs = nextMap;
+      await chrome.storage.local.set({ sessionConfigs: nextMap });
+      refreshEffectiveConfigForCurrentSession();
+      renderMountBar();
+      renderHud();
+      sendHeartbeat();
+    } catch (_) {
+    } finally {
+      draftPromoteInFlight = false;
+    }
+  }
+
+  function resetPerConversationRuntime() {
+    clearSilenceTimer();
+    runtime.lastProcessedModelSig = "";
+    runtime.lastAnalyzedSig = "";
+    runtime.lastAnalyzedResult = null;
+    runtime.isAnalyzingOptions = false;
+    runtime.upstreamState = "IDLE";
+    runtime.awaitingReplyForTurn = false;
+    runtime.reloadCount = 0;
+    runtime.lastThoughtsLength = 0;
+    runtime.lastThoughtsAt = 0;
+    runtime.lastSentPrompt = "";
+    optionsTrayDismissed = false;
+    resetStallTrackingState(true);
+    latestScopedCache = {
+      el: null,
+      rawLen: -1,
+      scoped: { full: "", strip_code: "", tail_only: "" }
+    };
+    closeOptionModal();
     if (
-      runtime.lastObservedConvId &&
-      currentId &&
-      runtime.lastObservedConvId !== currentId
+      runtime.phase === "STUCK_DOTS" ||
+      runtime.phase === "RECOVERING" ||
+      runtime.phase === "DEADLOCKED" ||
+      runtime.phase === "OPT_PICK" ||
+      runtime.phase === "ANALYZING"
     ) {
-      clearSilenceTimer();
-      runtime.lastProcessedModelSig = "";
-      runtime.lastAnalyzedSig = "";
-      runtime.lastAnalyzedResult = null;
-      runtime.isAnalyzingOptions = false;
-      runtime.upstreamState = "IDLE";
-      runtime.awaitingReplyForTurn = false;
-      runtime.reloadCount = 0;
-      runtime.lastThoughtsLength = 0;
-      runtime.lastThoughtsAt = 0;
-      resetStallTrackingState(true);
-      latestScopedCache = {
-        el: null,
-        rawLen: -1,
-        scoped: { full: "", strip_code: "", tail_only: "" }
-      };
-      closeOptionModal();
-      if (
-        runtime.phase === "STUCK_DOTS" ||
-        runtime.phase === "RECOVERING" ||
-        runtime.phase === "DEADLOCKED"
-      ) {
-        setPhase("IDLE", "守护就绪");
+      setPhase("IDLE", "守护就绪");
+    }
+  }
+
+  function scanConversationContext(forceDeep = false) {
+    const prevConvId = runtime.lastObservedConvId;
+    const currentId = extractConversationId();
+
+    if (prevConvId !== currentId) {
+      if (!prevConvId && currentId) {
+        // 从 /app 草稿进入 /app/<convId>：仅当本草稿确实发过消息（新建会话）时才将草稿绑定提升为该会话 ID
+        const draftWasActive = Boolean(
+          runtime.awaitingReplyForTurn ||
+            runtime.lastSentPrompt ||
+            runtime.userTurns > 0
+        );
+        runtime.convId = currentId;
+        runtime.lastObservedConvId = currentId;
+        if (draftWasActive) {
+          promoteDraftToConvIfNeeded(currentId);
+        } else {
+          resetPerConversationRuntime();
+        }
+        refreshEffectiveConfigForCurrentSession();
+        renderMountBar();
+        renderHud();
+      } else {
+        // 会话 A -> 会话 B 或 会话 A -> 新建空白会话 (/app)：立即切换为目标会话专属配置，零跨会话污染
+        runtime.convId = currentId;
+        runtime.lastObservedConvId = currentId;
+        resetPerConversationRuntime();
+        refreshEffectiveConfigForCurrentSession();
+        const postSwitchScoped = extractLatestScopedTexts(true);
+        if (
+          postSwitchScoped.full &&
+          !isEmptyOrDotsOnlyText(postSwitchScoped.full)
+        ) {
+          runtime.lastProcessedModelSig = hashSignature(
+            queryModelElements().length,
+            postSwitchScoped.full
+          );
+        }
+        renderMountBar();
+        renderHud();
+        sendHeartbeat();
+      }
+    } else {
+      runtime.convId = currentId;
+      const expectedKey = makeSessionKey(currentId, runtime.tabId);
+      if (expectedKey !== currentSessionKey) {
+        refreshEffectiveConfigForCurrentSession();
+        renderMountBar();
+        renderHud();
       }
     }
-    runtime.convId = currentId;
-    if (currentId) runtime.lastObservedConvId = currentId;
 
     const prevUserTurns = runtime.userTurns;
     const prevModelTurns = runtime.modelTurns;
@@ -1267,13 +1420,7 @@
   }
 
   async function saveMountToolsList(nextTools) {
-    config.mountTools = nextTools;
-    config.autoMountToolsList = nextTools.map((t) => t.name).join(", ");
-    await chrome.storage.local.set({
-      mountTools: nextTools,
-      autoMountToolsList: config.autoMountToolsList
-    });
-    renderMountBar();
+    await saveCurrentSessionPatch({ mountTools: nextTools }, nextTools);
   }
 
   function renderRescueBanner() {
@@ -1335,7 +1482,7 @@
           {
             type: "button",
             className: "opt-send-btn",
-            title: "直接发送此回答（含开启的@挂载）",
+            title: "直接发送此回答（含本会话开启的@挂载）",
             onClick: (e) => {
               e.stopPropagation();
               optionsTrayDismissed = true;
@@ -1363,13 +1510,22 @@
       runtime.phase === "RECOVERING";
     mountBarRefs.barRow.style.display = showBarRow ? "flex" : "none";
 
+    if (mountBarRefs.barLabel) {
+      const shortId = runtime.convId ? runtime.convId.slice(0, 6) : "草稿";
+      mountBarRefs.barLabel.textContent = `🔒本会话@`;
+      mountBarRefs.barLabel.title = runtime.convId
+        ? `仅绑定当前会话 ID (${runtime.convId})，绝不污染其他会话`
+        : "仅绑定当前新会话草稿，发送首条消息后自动绑定会话 ID";
+      mountBarRefs.barLabel.dataset.sid = shortId;
+    }
+
     const tools = normalizeMountTools(config.mountTools, config.autoMountToolsList);
     const chipsWrap = mountBarRefs.chipsWrap;
     while (chipsWrap.firstChild) chipsWrap.removeChild(chipsWrap.firstChild);
 
     if (!tools.length) {
       chipsWrap.appendChild(
-        h("span", { className: "empty-tip" }, "点右侧 + 添加要自动挂载的 @工具")
+        h("span", { className: "empty-tip" }, "本会话未挂载@（点 + 独立添加）")
       );
     } else {
       tools.forEach((tool, idx) => {
@@ -1379,8 +1535,8 @@
             type: "button",
             className: tool.enabled ? "chip on" : "chip off",
             title: tool.enabled
-              ? `已开启：发送消息时自动在最前方挂载 @${tool.name}（点击关闭）`
-              : `已关闭：发送时不挂载 @${tool.name}（点击开启）`,
+              ? `仅本会话开启：发送时自动前置挂载 @${tool.name}（点击关闭）`
+              : `已关闭：本会话发送时不挂载 @${tool.name}（点击开启）`,
             onClick: async (e) => {
               e.stopPropagation();
               const next = tools.map((t, i) =>
@@ -1395,7 +1551,7 @@
             "span",
             {
               className: "chip-del",
-              title: "移除此 @工具",
+              title: "从本会话移除此 @工具",
               onClick: async (e) => {
                 e.stopPropagation();
                 const next = tools.filter((_, i) => i !== idx);
@@ -1407,6 +1563,45 @@
         );
         chipsWrap.appendChild(chip);
       });
+    }
+
+    // 渲染历史常用 @工具一键添加到本会话的快捷建议（仅在点击「+ 添加@」时显示，不污染其他会话）
+    if (mountBarRefs.quickSuggestWrap) {
+      const wrap = mountBarRefs.quickSuggestWrap;
+      while (wrap.firstChild) wrap.removeChild(wrap.firstChild);
+      const curSet = new Set(tools.map((t) => t.name.toLowerCase()));
+      const suggestions = (knownMountToolNames || []).filter(
+        (n) => n && !curSet.has(n.toLowerCase())
+      );
+      if (mountBarAdding && suggestions.length > 0) {
+        wrap.style.display = "inline-flex";
+        suggestions.slice(0, 5).forEach((name) => {
+          wrap.appendChild(
+            h(
+              "button",
+              {
+                type: "button",
+                className: "suggest-chip",
+                title: `将 @${name} 添加并开启到当前会话（不影响其他会话）`,
+                onClick: async (e) => {
+                  e.stopPropagation();
+                  const cur = normalizeMountTools(config.mountTools, "");
+                  if (!cur.some((t) => t.name.toLowerCase() === name.toLowerCase())) {
+                    cur.push({ name, enabled: true });
+                    await saveMountToolsList(cur);
+                    updateMountBarStatus(`✓ 已为本会话开启 @${name}`, "#4ade80");
+                  }
+                  mountBarAdding = false;
+                  renderMountBar();
+                }
+              },
+              `+${name}`
+            )
+          );
+        });
+      } else {
+        wrap.style.display = "none";
+      }
     }
 
     mountBarRefs.addInputWrap.style.display = mountBarAdding ? "inline-flex" : "none";
@@ -1649,7 +1844,7 @@
         color: #e2e8f0;
         font-size: 11.5px;
       }
-      .bar-label { font-size: 11px; font-weight: 700; color: #93c5fd; white-space: nowrap; padding-right: 2px; }
+      .bar-label { font-size: 11px; font-weight: 700; color: #93c5fd; white-space: nowrap; padding-right: 2px; cursor: help; }
       .chips { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
       .empty-tip { font-size: 11px; color: #64748b; }
       .chip {
@@ -1700,6 +1895,18 @@
         font-size: 11.5px;
         outline: none;
       }
+      .suggest-wrap { display: none; align-items: center; flex-wrap: wrap; gap: 4px; }
+      .suggest-chip {
+        padding: 2px 7px;
+        border-radius: 999px;
+        border: 1px dashed rgba(56, 189, 248, 0.48);
+        background: rgba(14, 165, 233, 0.12);
+        color: #7dd3fc;
+        font-size: 10.5px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .suggest-chip:hover { background: rgba(14, 165, 233, 0.28); color: #fff; }
       .sep { width: 1px; height: 14px; background: rgba(148, 163, 184, 0.22); margin: 0 2px; }
       .ctrl-pill {
         padding: 3px 8px;
@@ -1848,8 +2055,10 @@
       optionsList
     );
 
-    // 下层：@挂载开关条
+    // 下层：本会话独立 @挂载开关条
+    const barLabel = h("span", { className: "bar-label" }, "🔒本会话@");
     const chipsWrap = h("div", { className: "chips" });
+    const quickSuggestWrap = h("span", { className: "suggest-wrap" });
     const addInput = h("input", {
       type: "text",
       className: "add-input",
@@ -1864,7 +2073,7 @@
         if (!cur.some((t) => t.name.toLowerCase() === clean.toLowerCase())) {
           cur.push({ name: clean, enabled: true });
           await saveMountToolsList(cur);
-          updateMountBarStatus(`✓ 已添加并开启 @${clean}`, "#4ade80");
+          updateMountBarStatus(`✓ 已为本会话开启 @${clean}`, "#4ade80");
         }
       }
       renderMountBar();
@@ -1887,7 +2096,20 @@
       "span",
       { className: "add-wrap" },
       addInput,
-      h("button", { type: "button", className: "ctrl-pill on", onClick: commitNewTool }, "确定")
+      h("button", { type: "button", className: "ctrl-pill on", onClick: commitNewTool }, "确定"),
+      h(
+        "button",
+        {
+          type: "button",
+          className: "ctrl-pill",
+          onClick: () => {
+            mountBarAdding = false;
+            addInput.value = "";
+            renderMountBar();
+          }
+        },
+        "取消"
+      )
     );
 
     const addTriggerBtn = h(
@@ -1895,7 +2117,7 @@
       {
         type: "button",
         className: "add-btn",
-        title: "新增一个 @工具 开关",
+        title: "仅向当前会话新增一个 @工具 开关",
         onClick: () => {
           mountBarAdding = true;
           renderMountBar();
@@ -1910,17 +2132,17 @@
       {
         type: "button",
         className: "ctrl-pill",
-        title: "仅当回复要求输入「继续」时自动发送「继续」",
+        title: "仅对当前会话生效：回复要求输入「继续」时自动发送「继续」",
         onClick: async () => {
           const next = !config.autoContinueEnabled;
-          await chrome.storage.local.set({ autoContinueEnabled: next });
+          await saveCurrentSessionPatch({ autoContinueEnabled: next });
           updateMountBarStatus(
-            next ? "已开启：识别要求继续时自动发送" : "已关闭自动继续",
+            next ? "本会话已开启：识别继续时自动发送" : "本会话已关闭自动继续",
             next ? "#4ade80" : "#94a3b8"
           );
         }
       },
-      "⏩自动继续:开"
+      "⏩自动继续:关"
     );
 
     const optModeBtn = h(
@@ -1928,17 +2150,17 @@
       {
         type: "button",
         className: "ctrl-pill",
-        title: "回复完成时自动用 Hydrogen 独立会话分析可选回答并填充到上方 UI",
+        title: "仅对当前会话生效：回复完成时自动用 Hydrogen 分析可选回答并填充到上方 UI",
         onClick: async () => {
           const next = !config.optionAnalyzerEnabled;
-          await chrome.storage.local.set({ optionAnalyzerEnabled: next });
+          await saveCurrentSessionPatch({ optionAnalyzerEnabled: next });
           updateMountBarStatus(
-            next ? "已开启：Hydrogen 自动分析选项" : "已关闭自动选项分析",
+            next ? "本会话已开启：Hydrogen 自动分析选项" : "本会话已关闭自动选项分析",
             next ? "#60a5fa" : "#94a3b8"
           );
         }
       },
-      "🧠Hydrogen分析:开"
+      "🧠Hydrogen分析:关"
     );
 
     const analyzeNowBtn = h(
@@ -1984,10 +2206,11 @@
     const barRow = h(
       "div",
       { className: "bar" },
-      h("span", { className: "bar-label" }, "@挂载"),
+      barLabel,
       chipsWrap,
       addTriggerBtn,
       addInputWrap,
+      quickSuggestWrap,
       h("span", { className: "sep" }),
       autoContBtn,
       optModeBtn,
@@ -2010,7 +2233,9 @@
       optionsSummary,
       optionsList,
       barRow,
+      barLabel,
       chipsWrap,
+      quickSuggestWrap,
       addTriggerBtn,
       addInputWrap,
       addInput,
@@ -3102,7 +3327,8 @@
         type: "RESCUE_TO_NEW_SESSION",
         rescuePrompt,
         autoSend: autoSend !== false,
-        sourceUrl: location.href
+        sourceUrl: location.href,
+        sourceSessionConfig: pickSessionFields(config)
       });
       if (res && res.ok) {
         updateMountBarStatus("✓ 已开启新会话并自动带入续接上下文", "#4ade80");
@@ -3391,6 +3617,10 @@
       await chrome.storage.local.remove("gw_pending_rescue");
     } catch (_) {}
 
+    if (pending.sourceSessionConfig && typeof pending.sourceSessionConfig === "object") {
+      await saveCurrentSessionPatch(pending.sourceSessionConfig);
+    }
+
     updateMountBarStatus("🚑 正在全新会话中自动填入并续接原会话上下文...", "#fbbf24");
 
     const editorDeadline = Date.now() + 20000;
@@ -3488,12 +3718,14 @@
       phaseDetail: runtime.phaseDetail,
       execSubstate: runtime.execSubstate,
       isAnalyzerTab: runtime.isAnalyzerTab,
+      sessionKey: runtime.sessionKey || currentSessionKey,
       approvalCount: runtime.approvalCount,
       blockedApprovalCount: runtime.blockedApprovalCount,
       blockedApprovalKeyword: runtime.blockedApprovalKeyword,
       autoContinueCount: runtime.autoContinueCount,
       autoContinueEnabled: Boolean(config.autoContinueEnabled),
       optionAnalyzerEnabled: Boolean(config.optionAnalyzerEnabled),
+      autoApproveTools: Boolean(config.autoApproveTools),
       activeMountToolsCount: getActiveMountToolNames().length,
       reloadCount: runtime.reloadCount,
       deadlockStrikes: runtime.deadlockStrikes,
@@ -3625,12 +3857,14 @@
       "button",
       {
         className: "btn ok",
-        title: "点击一键开关工具弹窗自动审批",
+        title: "仅对当前会话生效：一键开关工具弹窗自动审批",
         onClick: async () => {
-          await chrome.storage.local.set({ autoApproveTools: !config.autoApproveTools });
+          await saveCurrentSessionPatch({
+            autoApproveTools: !config.autoApproveTools
+          });
         }
       },
-      "审批✓"
+      "审批×"
     );
 
     const updBtn = h(
@@ -3960,7 +4194,14 @@
     chrome.storage.local.get(null, async (rawSaved) => {
       const { config: migrated, patch } = migrateConfig(rawSaved);
       if (Object.keys(patch).length > 0) chrome.storage.local.set(patch);
-      config = migrated;
+      globalConfig = migrated;
+      allSessionConfigs =
+        (migrated && migrated.sessionConfigs && typeof migrated.sessionConfigs === "object"
+          ? migrated.sessionConfigs
+          : {}) || {};
+      knownMountToolNames = Array.isArray(migrated.knownMountToolNames)
+        ? migrated.knownMountToolNames
+        : [];
 
       if (rawSaved && rawSaved.remoteRulesCache && rawSaved.remoteRulesCache.rules) {
         activeRemoteRules = mergeRemoteRules(rawSaved.remoteRulesCache.rules);
@@ -3984,6 +4225,10 @@
           }
         }
       } catch (_) {}
+
+      runtime.convId = extractConversationId();
+      runtime.lastObservedConvId = runtime.convId;
+      refreshEffectiveConfigForCurrentSession();
 
       // 首次加载时仅当最新回复为完整真实正文时才锁定签名，若一打开就卡在点点点则允许自愈
       const initialScoped = scanConversationContext(true);
@@ -4009,8 +4254,27 @@
     });
 
     chrome.storage.onChanged.addListener((changes) => {
+      let needsRefresh = false;
       for (const k of Object.keys(changes)) {
-        if (k in DEFAULT_CONFIG) config[k] = changes[k].newValue;
+        if (k === "sessionConfigs") {
+          allSessionConfigs =
+            changes.sessionConfigs.newValue &&
+            typeof changes.sessionConfigs.newValue === "object"
+              ? changes.sessionConfigs.newValue
+              : {};
+          needsRefresh = true;
+        } else if (k === "knownMountToolNames") {
+          knownMountToolNames = Array.isArray(changes.knownMountToolNames.newValue)
+            ? changes.knownMountToolNames.newValue
+            : [];
+          needsRefresh = true;
+        } else if (k in DEFAULT_CONFIG && !SESSION_SCOPED_KEYS.includes(k)) {
+          globalConfig[k] = changes[k].newValue;
+          needsRefresh = true;
+        }
+      }
+      if (needsRefresh) {
+        refreshEffectiveConfigForCurrentSession();
       }
       if (changes.remoteRulesCache && changes.remoteRulesCache.newValue && changes.remoteRulesCache.newValue.rules) {
         activeRemoteRules = mergeRemoteRules(changes.remoteRulesCache.newValue.rules);
@@ -4076,9 +4340,9 @@
 
       if (msg.action === "TOGGLE_AUTO_CONTINUE") {
         const next = !config.autoContinueEnabled;
-        chrome.storage.local.set({ autoContinueEnabled: next }, () => {
+        saveCurrentSessionPatch({ autoContinueEnabled: next }).then(() => {
           updateMountBarStatus(
-            next ? "已开启自动继续" : "已暂停自动继续",
+            next ? "本会话已开启自动继续" : "本会话已暂停自动继续",
             next ? "#4ade80" : "#94a3b8"
           );
           sendResponse({ ok: true, autoContinueEnabled: next });

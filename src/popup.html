@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <title>GeminiWatcher v2.3.0 控制台</title>
+  <title>GeminiWatcher v2.4.0 控制台</title>
   <style>
     :root { color-scheme: dark; }
     * { box-sizing: border-box; }
@@ -131,6 +131,32 @@
       padding: 0 2px;
     }
     .chip-del:hover { opacity: 1; color: #fca5a5; }
+    .suggest-wrap { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; align-items: center; }
+    .suggest-chip {
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px dashed rgba(56, 189, 248, 0.5);
+      background: rgba(14, 165, 233, 0.12);
+      color: #7dd3fc;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .suggest-chip:hover { background: rgba(14, 165, 233, 0.28); color: #fff; }
+    .session-bind-card {
+      background: linear-gradient(135deg, rgba(30, 58, 138, 0.28), rgba(15, 23, 42, 0.92));
+      border: 1px solid rgba(56, 189, 248, 0.45);
+    }
+    .session-id-pill {
+      font-size: 10px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(14, 165, 233, 0.2);
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      color: #bae6fd;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-weight: 700;
+    }
 
     .add-row { display: flex; gap: 6px; }
     .switch-row {
@@ -254,7 +280,7 @@
       <div class="brand">
         <img src="../icons/icon48.png" alt="GW" />
         <span class="brand-name">GeminiWatcher</span>
-        <span id="versionTag" class="ver-tag">v2.3.0</span>
+        <span id="versionTag" class="ver-tag">v2.4.0</span>
         <span id="livePhase" class="pill">待命</span>
       </div>
       <div class="top-actions">
@@ -270,35 +296,55 @@
     </div>
 
     <div class="tab-bar">
-      <button type="button" class="tab-btn active" data-tab="main">🎛️ 主控</button>
-      <button type="button" class="tab-btn" data-tab="system">⚙️ 设置与更新</button>
+      <button type="button" class="tab-btn active" data-tab="main">🎛️ 主控（单会话）</button>
+      <button type="button" class="tab-btn" data-tab="system">⚙️ 全局设置与更新</button>
     </div>
   </div>
 
   <div class="content">
-    <!-- ==================== TAB 1: 主控 ==================== -->
+    <!-- ==================== TAB 1: 单会话独立主控 ==================== -->
     <div id="pane-main" class="tab-pane active">
+      <!-- 0. 当前会话 ID 绑定作用域 -->
+      <div class="card session-bind-card">
+        <div class="card-hdr">
+          <span class="card-title">🔒 当前绑定会话（独立隔离，零污染）</span>
+          <span id="sessionIdBadge" class="session-id-pill">未连接</span>
+        </div>
+        <div class="field" style="margin-bottom:6px;">
+          <select id="activeSessionSelect"></select>
+        </div>
+        <p id="sessionBindingHint" class="sub-hint" style="margin-bottom:6px;">
+          下方 @挂载、Hydrogen 分析、自动继续与工具审批均仅绑定到当前选中的会话 ID。
+        </p>
+        <div class="btn-row">
+          <select id="copyFromSessionSelect" style="flex:1.4;min-width:0;"></select>
+          <button type="button" id="copySessionCfgBtn" class="mini-btn primary">📋 复制到此会话</button>
+          <button type="button" id="resetSessionCfgBtn" class="mini-btn">🧹 清空本会话</button>
+        </div>
+      </div>
+
       <!-- 1. 对话框上方 @挂载开关条 -->
       <div class="card">
         <div class="card-hdr">
-          <span class="card-title">🔗 对话框上方悬浮 @挂载开关</span>
+          <span class="card-title">🔗 本会话悬浮 @挂载开关</span>
           <input type="checkbox" id="autoMountToolsEnabled" />
         </div>
-        <p class="sub-hint">开启后在输入框正上方显示 @工具开关条；点击按钮仅切换开关，每次发送时自动前置挂载到消息最前方。</p>
+        <p class="sub-hint">仅对当前会话生效：点击按钮仅切换开关，发送时自动将本会话开启的 @工具 挂载到消息最前方。</p>
         <div id="mountToolsChipWrap" class="chip-wrap"></div>
         <div class="add-row">
           <input type="text" id="newToolInput" placeholder="输入工具名，如 GitHub MCP Server" />
           <button type="button" id="addToolBtn" class="primary" style="flex:0 0 auto;">+ 添加</button>
         </div>
+        <div id="knownToolsSuggestWrap" class="suggest-wrap" style="display:none;"></div>
       </div>
 
       <!-- 2. 独立 Hydrogen 会话分析回答选项 -->
       <div class="card">
         <div class="card-hdr">
-          <span class="card-title">🧠 独立 Hydrogen 会话分析选项</span>
+          <span class="card-title">🧠 本会话 Hydrogen 选项分析</span>
           <input type="checkbox" id="optionAnalyzerEnabled" />
         </div>
-        <p class="sub-hint">自动使用独立后台 Hydrogen 会话分析最新回复，将选项直接填充到输入框上方 UI，点击即填入下方聊天框。</p>
+        <p class="sub-hint">仅本会话开启时，自动用独立后台 Hydrogen 会话分析回复并填充到输入框上方 UI，点击填入下方聊天框。</p>
         <div class="field" style="margin-bottom:7px;">
           <label for="analyzerModelName">分析会话使用的模型（自动切换下拉菜单）</label>
           <input type="text" id="analyzerModelName" placeholder="Hydrogen" />
@@ -317,16 +363,16 @@
       <!-- 3. 识别「继续」自动推进 -->
       <div class="card">
         <div class="card-hdr">
-          <span class="card-title">⏩ 识别要求「继续」自动发送</span>
+          <span class="card-title">⏩ 本会话识别「继续」自动发送</span>
           <input type="checkbox" id="autoContinueEnabled" />
         </div>
-        <p class="sub-hint">只在模型回复明确要求用户输入「继续」时自动发继续，不再盲目发送写死的话术。</p>
+        <p class="sub-hint">仅本会话生效：只在回复明确要求用户输入「继续」时自动发继续。</p>
         <div class="field">
           <label for="continueText">自动发送的文字</label>
           <input type="text" id="continueText" placeholder="继续" />
         </div>
         <details style="margin-top:6px;">
-          <summary>自定义「要求继续」识别关键词（可选）</summary>
+          <summary>自定义本会话「要求继续」识别关键词（可选）</summary>
           <div style="margin-top:6px;">
             <textarea id="continueTriggerKeywords" rows="2"></textarea>
           </div>
@@ -336,7 +382,7 @@
       <!-- 4. 工具弹窗自动审批 -->
       <div class="card">
         <div class="card-hdr">
-          <span class="card-title">⚡ 工具调用弹窗自动审批</span>
+          <span class="card-title">⚡ 本会话工具调用自动审批</span>
           <input type="checkbox" id="autoApproveTools" />
         </div>
         <div class="field">
@@ -347,7 +393,7 @@
           </select>
         </div>
         <details style="margin-top:6px;">
-          <summary>🛑 高危操作黑名单拦截设置</summary>
+          <summary>🛑 本会话高危操作黑名单拦截设置</summary>
           <div style="margin-top:6px;">
             <div class="switch-row">
               <label for="autoApproveBlacklistEnabled">命中高危词时暂停点击并桌面告警</label>
@@ -363,7 +409,7 @@
         <div class="card-hdr">
           <span class="card-title">🚑 防「...」卡死快捷救援</span>
         </div>
-        <p class="sub-hint">遇到对话停留在点点点不推进或刷新仍卡死时，可立即停止重试，或一键提取上下文到干净新会话续接。</p>
+        <p class="sub-hint">遇到对话停留在点点点不推进或刷新仍卡死时，可立即停止重试，或一键提取上下文与本会话配置到干净新会话续接。</p>
         <div class="btn-row">
           <button type="button" id="unstickNowBtn" class="warn" style="flex:1;">🛠️ 立即停止重试解卡</button>
           <button type="button" id="rescueNewSessionBtn" class="danger" style="flex:1;">🚑 换新会话续接</button>
@@ -382,11 +428,11 @@
       </div>
     </div>
 
-    <!-- ==================== TAB 2: 设置与更新 ==================== -->
+    <!-- ==================== TAB 2: 全局设置与更新 ==================== -->
     <div id="pane-system" class="tab-pane">
       <div class="card">
         <div class="card-hdr">
-          <span class="card-title">✨ 防卡死自愈与舒适体验</span>
+          <span class="card-title">✨ 全局防卡死自愈与舒适体验</span>
         </div>
         <div class="field" style="margin-bottom:7px;">
           <label for="dotsStalledSec">「...」点点点无输出自动解卡超时 (秒，默认 45)</label>
@@ -422,7 +468,7 @@
       <div class="card">
         <div class="card-hdr">
           <span class="card-title">🐙 GitHub 直连自更新（免 git pull）</span>
-          <span id="sysUpdateBadge" class="badge-inline">v2.3.0</span>
+          <span id="sysUpdateBadge" class="badge-inline">v2.4.0</span>
         </div>
         <p id="sysUpdateSummary" class="sub-hint">支持直接从 GitHub 一键原地更新本地插件并自动重载，以及热同步 Gemini 选择器。</p>
         <div class="btn-row" style="margin-bottom:8px;">

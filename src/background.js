@@ -1,9 +1,9 @@
 /**
- * GeminiWatcher v2.3.0 Background Service Worker
+ * GeminiWatcher v2.4.0 Background Service Worker
  * 职责：
- * 1. 独立后台 Hydrogen 分析会话调度 (Separate-Session Option Analyzer)
- * 2. 防丢弃保护：锁定所有 gemini.google.com 标签页 autoDiscardable = false
- * 3. 工具栏实时状态徽章 (Badge) & 多标签会话列表管理
+ * 1. 单会话 ID 独立绑定会话列表与草稿清理 + 工具栏实时状态徽章
+ * 2. 独立后台 Hydrogen 分析会话调度 (Separate-Session Option Analyzer)
+ * 3. 防丢弃保护：锁定所有 gemini.google.com 标签页 autoDiscardable = false
  * 4. GitHub 直连自更新检测 & 云端规则/选择器热同步
  * 5. 网络探测安全刷新 + 刷新后恢复快照持久化 + 死锁一键开启新会话续接 (RESCUE_TO_NEW_SESSION)
  */
@@ -13,6 +13,9 @@ importScripts("/src/presets.js");
 const {
   DEFAULT_CONFIG,
   GITHUB_DEFAULTS,
+  makeSessionKey,
+  pickSessionFields,
+  deleteSessionConfig,
   migrateConfig,
   compareVersions,
   mergeRemoteRules
@@ -292,7 +295,13 @@ async function updateActionBadge() {
     } else if (session && session.phase === "STREAMING") {
       text = "GEN";
       color = "#d97706";
-    } else if (cfg.autoContinueEnabled && session) {
+    } else if (
+      session &&
+      (session.autoContinueEnabled ||
+        session.optionAnalyzerEnabled ||
+        session.autoApproveTools ||
+        (session.activeMountToolsCount || 0) > 0)
+    ) {
       text = "ON";
       color = "#16a34a";
     } else {
@@ -778,7 +787,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         for (const tab of tabs) {
           if (!tab.id) continue;
           const telemetry = await fetchTabTelemetryFresh(tab.id);
-          const convId = extractConvIdFromUrl(tab.url);
+          const convId =
+            extractConvIdFromUrl(tab.url) || (telemetry && telemetry.convId) || "";
+          const sessionKey = makeSessionKey(convId, tab.id);
           sessions.push({
             tabId: tab.id,
             windowId: tab.windowId,
@@ -790,6 +801,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 .trim() || "Gemini 会话",
             url: tab.url || "",
             convId,
+            sessionKey,
             telemetry
           });
         }
@@ -805,12 +817,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           displayTab && displayTab.id
             ? await fetchTabTelemetryFresh(displayTab.id)
             : null;
+        const convId = displayTab
+          ? extractConvIdFromUrl(displayTab.url) || (telemetry && telemetry.convId) || ""
+          : "";
+        const sessionKey = displayTab ? makeSessionKey(convId, displayTab.id) : "";
         sendResponse({
           ok: true,
           tabId: displayTab ? displayTab.id : null,
           windowId: displayTab ? displayTab.windowId : null,
           url: displayTab ? displayTab.url : "",
-          convId: displayTab ? extractConvIdFromUrl(displayTab.url) : "",
+          title: displayTab
+            ? (displayTab.title || "Gemini")
+                .replace(/\s*[-–—|]\s*Google Gemini.*$/i, "")
+                .trim() || "Gemini 会话"
+            : "",
+          convId,
+          sessionKey,
           totalGeminiTabs: allTabsCount,
           analyzerTabId,
           telemetry
@@ -851,6 +873,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         try {
           const rescuePrompt = String(msg.rescuePrompt || "").trim();
           const autoSend = msg.autoSend !== false;
+          const sourceSessionConfig = msg.sourceSessionConfig
+            ? pickSessionFields(msg.sourceSessionConfig)
+            : null;
           const created = await chrome.tabs.create({
             url: "https://gemini.google.com/app",
             active: true
@@ -866,13 +891,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               rescuePrompt,
               autoSend,
               sourceUrl: String(msg.sourceUrl || ""),
+              sourceSessionConfig,
               createdAt: Date.now()
             }
           });
           await pushNotification(
             "已开启干净新会话续接",
             autoSend
-              ? "原卡死会话的最近上下文已自动带入新会话并发送。"
+              ? "原卡死会话的最近上下文与本会话绑定配置已自动带入新会话并发送。"
               : "原卡死会话的最近上下文已填入新会话输入框。"
           );
           sendResponse({ ok: true, tabId: created.id });
@@ -959,12 +985,21 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
     analyzerTabId = null;
     analyzerUsageCount = 0;
   }
+  // 清理已关闭标签页的临时草稿配置，保留所有已绑定会话 ID (conv:*) 的持久配置
+  try {
+    const stored = await chrome.storage.local.get("sessionConfigs");
+    const draftKey = makeSessionKey("", tabId);
+    if (stored && stored.sessionConfigs && draftKey in stored.sessionConfigs) {
+      const cleaned = deleteSessionConfig(stored.sessionConfigs, draftKey);
+      await chrome.storage.local.set({ sessionConfigs: cleaned });
+    }
+  } catch (_) {}
   await persistSessionCache();
   await updateActionBadge();
 });
 
 chrome.storage.onChanged.addListener((changes) => {
-  if (changes.autoContinueEnabled || changes.githubUpdateState) {
+  if (changes.sessionConfigs || changes.githubUpdateState) {
     updateActionBadge();
   }
 });

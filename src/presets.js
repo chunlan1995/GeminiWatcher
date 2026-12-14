@@ -1,11 +1,11 @@
 /**
- * GeminiWatcher v2.3.0 Shared Core Logic
+ * GeminiWatcher v2.4.0 Shared Core Logic
+ * - 单会话 ID 独立绑定架构 (sessionConfigs[convId]): @挂载工具、自动继续、Hydrogen 分析、工具审批等严格按会话隔离，零跨会话污染
  * - 防“点点点 (...)”卡死自愈：空/占位文本识别 + 三级解卡阶梯 + 死锁新会话自动续接提示词构造
  * - 默认使用 Hydrogen 模型在独立会话中分析回复选项 + 超强健 JSON 扫描解析器
- * - @挂载开关列表管理 + 识别要求「继续」自动推进 + 工具审批与黑名单 + 云端规则热同步
  */
 (() => {
-  const EXTENSION_VERSION = "2.3.0";
+  const EXTENSION_VERSION = "2.4.0";
 
   const GITHUB_DEFAULTS = {
     repo: "chunlan1995/GeminiWatcher",
@@ -23,7 +23,7 @@
 
   const DEFAULT_REMOTE_RULES = {
     schemaVersion: 1,
-    updatedAt: "2026-12-10T02:30:00Z",
+    updatedAt: "2026-12-14T03:00:00Z",
     selectors: {
       editor: [
         'rich-textarea div.ql-editor[contenteditable="true"]',
@@ -132,31 +132,56 @@
     extraContinueKeywords: []
   };
 
-  const DEFAULT_CONFIG = {
-    // 1. 输入框上方悬浮 @挂载开关条（点击为开关，发送时自动前置挂载）
+  /**
+   * 严格按单个 Gemini 会话 ID (convId) 独立绑定的选项字段（绝不跨会话污染）
+   */
+  const SESSION_SCOPED_KEYS = [
+    "autoMountToolsEnabled",
+    "mountTools",
+    "autoMountToolsList",
+    "autoContinueEnabled",
+    "continueText",
+    "continueTriggerKeywords",
+    "optionAnalyzerEnabled",
+    "analyzerModelName",
+    "optionAnalyzerAutoPopup",
+    "autoApproveTools",
+    "autoApprovePriority",
+    "autoApproveBlacklistEnabled",
+    "autoApproveBlacklist"
+  ];
+
+  /**
+   * 未配置过的新会话默认干净配置：
+   * - 悬浮条默认可见方便随手配置，但挂载工具列表为空、所有自动化开关默认关闭，彻底杜绝污染其他无关会话
+   */
+  const DEFAULT_SESSION_CONFIG = {
     autoMountToolsEnabled: true,
     mountTools: [],
     autoMountToolsList: "",
-
-    // 2. 极简自动推进：仅在回复要求用户输入「继续」时自动发送「继续」
-    autoContinueEnabled: true,
+    autoContinueEnabled: false,
     continueText: "继续",
     continueTriggerKeywords: DEFAULT_CONTINUE_TRIGGER_KEYWORDS,
-    silenceMs: 2800,
-
-    // 3. 独立 Hydrogen 会话选项分析 -> 自动填充到输入框上方 UI（点击填入聊天框）
-    optionAnalyzerEnabled: true,
+    optionAnalyzerEnabled: false,
     analyzerModelName: "Hydrogen",
-    optionAnalyzerAutoPopup: false, // 默认直接填充到输入框上方内联 UI 条，不遮挡阅读；也可手动展开弹窗
-
-    // 4. 工具弹窗自动审批 + 高危黑名单
-    autoApproveTools: true,
+    optionAnalyzerAutoPopup: false,
+    autoApproveTools: false,
     autoApprovePriority: "always_first",
-    autoApproveWhenPaused: true,
     autoApproveBlacklistEnabled: true,
-    autoApproveBlacklist: DEFAULT_APPROVAL_BLACKLIST_GENERAL,
+    autoApproveBlacklist: DEFAULT_APPROVAL_BLACKLIST_GENERAL
+  };
 
-    // 5. 稳定守护、卡死解卡与防休眠
+  const DEFAULT_CONFIG = {
+    // 会话级字段基线（运行时会由当前会话 ID 的 sessionConfigs[sessionKey] 覆盖）
+    ...DEFAULT_SESSION_CONFIG,
+
+    // 按会话 ID 存储的独立配置映射 { "conv:<id>": { ... }, "draft:<tabId>": { ... } }
+    sessionConfigs: {},
+    // 全局记忆的常用 @工具名称（仅作为「+ 添加@」快捷提示，不会自动启用或污染任何会话）
+    knownMountToolNames: [],
+
+    // 全局通用：稳定守护、卡死解卡、体验与防休眠
+    silenceMs: 2800,
     lockToSession: false,
     boundTabId: null,
     boundConvId: "",
@@ -175,7 +200,7 @@
     notifyOnEvents: true,
     soundAlertEnabled: true,
 
-    // 6. GitHub 直连自更新与云端规则热同步
+    // 全局通用：GitHub 直连自更新与云端规则热同步
     githubRepo: GITHUB_DEFAULTS.repo,
     githubBranch: GITHUB_DEFAULTS.branch,
     githubAutoCheckUpdate: true,
@@ -184,7 +209,8 @@
     enabled: true,
     migratedV210Simple: true,
     migratedV220Hydrogen: true,
-    migratedV230AntiStuck: true
+    migratedV230AntiStuck: true,
+    migratedV240PerSession: true
   };
 
   function parseCommaTerms(raw) {
@@ -226,6 +252,162 @@
     return out;
   }
 
+  function makeSessionKey(convId, tabId = null) {
+    const cleanConv = String(convId || "").trim();
+    if (cleanConv) return `conv:${cleanConv}`;
+    if (tabId !== null && tabId !== undefined && String(tabId).trim() !== "") {
+      return `draft:${tabId}`;
+    }
+    return "draft:local";
+  }
+
+  function pickSessionFields(obj) {
+    const src = obj && typeof obj === "object" ? obj : {};
+    const out = {};
+    for (const k of SESSION_SCOPED_KEYS) {
+      if (k in src && src[k] !== undefined) out[k] = src[k];
+    }
+    if ("mountTools" in out || "autoMountToolsList" in out) {
+      out.mountTools = normalizeMountTools(out.mountTools, out.autoMountToolsList);
+      out.autoMountToolsList = out.mountTools.map((t) => t.name).join(", ");
+    }
+    return out;
+  }
+
+  function extractSessionConfig(allSessionConfigs, sessionKey) {
+    const map =
+      allSessionConfigs && typeof allSessionConfigs === "object"
+        ? allSessionConfigs
+        : {};
+    const raw = sessionKey && map[sessionKey] && typeof map[sessionKey] === "object"
+      ? map[sessionKey]
+      : null;
+    const merged = {
+      ...DEFAULT_SESSION_CONFIG,
+      ...(raw ? pickSessionFields(raw) : {})
+    };
+    merged.mountTools = normalizeMountTools(
+      merged.mountTools,
+      raw ? raw.autoMountToolsList : ""
+    );
+    merged.autoMountToolsList = merged.mountTools.map((t) => t.name).join(", ");
+    return merged;
+  }
+
+  function mergeKnownToolNames(existingNames, toolsOrNames) {
+    const out = [];
+    const seen = new Set();
+    const pushName = (raw) => {
+      const clean = String(raw || "")
+        .replace(/^[@＠]+/, "")
+        .trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push(clean);
+    };
+    if (Array.isArray(existingNames)) {
+      for (const n of existingNames) pushName(n);
+    }
+    if (Array.isArray(toolsOrNames)) {
+      for (const item of toolsOrNames) {
+        if (typeof item === "string") pushName(item);
+        else if (item && typeof item === "object" && item.name) pushName(item.name);
+      }
+    } else if (typeof toolsOrNames === "string") {
+      for (const term of parseCommaTerms(toolsOrNames)) pushName(term);
+    }
+    return out.slice(0, 30);
+  }
+
+  function upsertSessionConfig(allSessionConfigs, sessionKey, patch, meta = {}) {
+    const next = {
+      ...(allSessionConfigs && typeof allSessionConfigs === "object"
+        ? allSessionConfigs
+        : {})
+    };
+    if (!sessionKey) return next;
+    const prev = next[sessionKey] && typeof next[sessionKey] === "object"
+      ? next[sessionKey]
+      : {};
+    const base = extractSessionConfig(next, sessionKey);
+    const cleanPatch = pickSessionFields(patch);
+    const updated = {
+      ...base,
+      ...cleanPatch,
+      convId:
+        meta.convId !== undefined
+          ? String(meta.convId || "")
+          : prev.convId || (sessionKey.startsWith("conv:") ? sessionKey.slice(5) : ""),
+      title:
+        meta.title !== undefined && String(meta.title).trim()
+          ? String(meta.title).trim().slice(0, 80)
+          : prev.title || "",
+      updatedAt: Date.now()
+    };
+    updated.mountTools = normalizeMountTools(updated.mountTools, "");
+    updated.autoMountToolsList = updated.mountTools.map((t) => t.name).join(", ");
+    next[sessionKey] = updated;
+
+    // LRU 限制：最多保留 150 个已保存会话配置，避免长期使用导致存储膨胀
+    const convKeys = Object.keys(next).filter((k) => k.startsWith("conv:"));
+    if (convKeys.length > 150) {
+      convKeys.sort(
+        (a, b) => Number((next[a] && next[a].updatedAt) || 0) - Number((next[b] && next[b].updatedAt) || 0)
+      );
+      for (const oldKey of convKeys.slice(0, convKeys.length - 150)) {
+        delete next[oldKey];
+      }
+    }
+    return next;
+  }
+
+  function promoteDraftSessionConfig(allSessionConfigs, tabId, newConvId, title = "") {
+    const map =
+      allSessionConfigs && typeof allSessionConfigs === "object"
+        ? { ...allSessionConfigs }
+        : {};
+    const cleanConv = String(newConvId || "").trim();
+    if (!cleanConv) return { sessionConfigs: map, promoted: false };
+    const draftKey = makeSessionKey("", tabId);
+    const convKey = makeSessionKey(cleanConv, tabId);
+    const draftEntry = map[draftKey];
+    if (!draftEntry || typeof draftEntry !== "object") {
+      return { sessionConfigs: map, promoted: false };
+    }
+    delete map[draftKey];
+    // 仅在目标 convId 尚未配置时将草稿提升为该会话绑定配置，避免覆盖已有会话
+    if (!map[convKey]) {
+      const promoted = upsertSessionConfig(map, convKey, draftEntry, {
+        convId: cleanConv,
+        title: title || draftEntry.title || ""
+      });
+      return { sessionConfigs: promoted, promoted: true };
+    }
+    return { sessionConfigs: map, promoted: false };
+  }
+
+  function deleteSessionConfig(allSessionConfigs, sessionKey) {
+    const next = {
+      ...(allSessionConfigs && typeof allSessionConfigs === "object"
+        ? allSessionConfigs
+        : {})
+    };
+    if (sessionKey && sessionKey in next) {
+      delete next[sessionKey];
+    }
+    return next;
+  }
+
+  function resolveEffectiveConfig(globalConfig, sessionConfig) {
+    const g = { ...DEFAULT_CONFIG, ...(globalConfig && typeof globalConfig === "object" ? globalConfig : {}) };
+    const s = { ...DEFAULT_SESSION_CONFIG, ...(sessionConfig && typeof sessionConfig === "object" ? pickSessionFields(sessionConfig) : {}) };
+    s.mountTools = normalizeMountTools(s.mountTools, "");
+    s.autoMountToolsList = s.mountTools.map((t) => t.name).join(", ");
+    return { ...g, ...s };
+  }
+
   function migrateConfig(rawSaved) {
     const existing = rawSaved && typeof rawSaved === "object" ? rawSaved : {};
     const merged = { ...DEFAULT_CONFIG, ...existing };
@@ -244,9 +426,6 @@
     }
 
     if (!existing.migratedV210Simple) {
-      if (typeof existing.autoContinueEnabled !== "boolean") {
-        merged.autoContinueEnabled = true;
-      }
       if (!existing.continueText || !String(existing.continueText).trim()) {
         merged.continueText = "继续";
       }
@@ -256,22 +435,12 @@
       ) {
         merged.continueTriggerKeywords = DEFAULT_CONTINUE_TRIGGER_KEYWORDS;
       }
-      if (typeof existing.optionAnalyzerEnabled !== "boolean") {
-        merged.optionAnalyzerEnabled = true;
-      }
-      if (typeof existing.autoMountToolsEnabled !== "boolean") {
-        merged.autoMountToolsEnabled = true;
-      }
       if (!existing.githubRepo) merged.githubRepo = GITHUB_DEFAULTS.repo;
       if (!existing.githubBranch) merged.githubBranch = GITHUB_DEFAULTS.branch;
       merged.migratedV210Simple = true;
       Object.assign(patch, {
-        autoContinueEnabled: merged.autoContinueEnabled,
         continueText: merged.continueText,
         continueTriggerKeywords: merged.continueTriggerKeywords,
-        optionAnalyzerEnabled: merged.optionAnalyzerEnabled,
-        autoMountToolsEnabled: merged.autoMountToolsEnabled,
-        mountTools: merged.mountTools,
         githubRepo: merged.githubRepo,
         githubBranch: merged.githubBranch,
         migratedV210Simple: true
@@ -309,6 +478,32 @@
         autoMigrateOnDeadlock: merged.autoMigrateOnDeadlock,
         migratedV230AntiStuck: true
       });
+    }
+
+    if (!existing.migratedV240PerSession) {
+      const known = mergeKnownToolNames(
+        existing.knownMountToolNames,
+        normalizedTools
+      );
+      const sessionConfigs =
+        existing.sessionConfigs && typeof existing.sessionConfigs === "object"
+          ? { ...existing.sessionConfigs }
+          : {};
+      merged.knownMountToolNames = known;
+      merged.sessionConfigs = sessionConfigs;
+      merged.migratedV240PerSession = true;
+      Object.assign(patch, {
+        knownMountToolNames: known,
+        sessionConfigs,
+        migratedV240PerSession: true
+      });
+    }
+
+    if (!merged.sessionConfigs || typeof merged.sessionConfigs !== "object") {
+      merged.sessionConfigs = {};
+    }
+    if (!Array.isArray(merged.knownMountToolNames)) {
+      merged.knownMountToolNames = [];
     }
 
     return { config: merged, patch };
@@ -938,9 +1133,19 @@
     DEFAULT_APPROVAL_BLACKLIST_GENERAL,
     DEFAULT_CONTINUE_TRIGGER_KEYWORDS,
     DEFAULT_CONTINUE_EXCLUDE_KEYWORDS,
+    SESSION_SCOPED_KEYS,
+    DEFAULT_SESSION_CONFIG,
     DEFAULT_CONFIG,
     parseCommaTerms,
     normalizeMountTools,
+    makeSessionKey,
+    pickSessionFields,
+    extractSessionConfig,
+    mergeKnownToolNames,
+    upsertSessionConfig,
+    promoteDraftSessionConfig,
+    deleteSessionConfig,
+    resolveEffectiveConfig,
     migrateConfig,
     compareVersions,
     mergeRemoteRules,

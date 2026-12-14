@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "GeminiWatcher - Smart @Mount, Hydrogen Option Picker & Anti-Stuck",
-  "version": "2.3.0",
-  "description": "Gemini 网页版增强：输入框上方悬浮 @工具开关、Hydrogen 独立会话选项分析与一键填入、识别「继续」自动推进、「...」卡顿自动解卡与刷新死锁一键换新会话续接、GitHub 免 git pull 自更新。",
+  "version": "2.4.0",
+  "description": "Gemini 网页版增强：单会话 ID 独立绑定 @挂载工具与各项开关（零跨会话污染）、Hydrogen 独立会话选项分析与一键填入、识别「继续」自动推进、「...」卡顿自愈与死锁换新会话续接、GitHub 免 git pull 自更新。",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
@@ -26,7 +26,7 @@
   },
   "action": {
     "default_popup": "src/popup.html",
-    "default_title": "GeminiWatcher v2.3.0 控制台",
+    "default_title": "GeminiWatcher v2.4.0 控制台",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",
