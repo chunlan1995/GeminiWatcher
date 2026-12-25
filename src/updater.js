@@ -18,7 +18,6 @@ const {
 const IDB_NAME = "gw_updater_idb";
 const IDB_STORE = "handles";
 const DIR_HANDLE_KEY = "extension_root_dir";
-const DOWNLOAD_CONCURRENCY = 6;
 
 let cachedDirHandle = null;
 let isUpdating = false;
@@ -210,21 +209,66 @@ async function fetchRemoteFileList(repo, branch, token) {
   return files;
 }
 
-async function downloadAllParallel(files, rawBase, token) {
+const DOWNLOAD_CONCURRENCY = 3;
+const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
+const RETRY_DELAYS_MS = [400, 900, 1800];
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchFileWithRetryAndFallback(repo, branch, rel, token) {
+  const rawUrl = `https://raw.githubusercontent.com/${repo}/${branch}/${rel}?_gw=${Date.now()}`;
+  const rawHeaders = token ? { Authorization: `Bearer ${token}` } : {};
+  let lastErr = "";
+
+  // 1. raw.githubusercontent.com + 指数退避重试（抗 GitHub CDN / 代理瞬时 503/502/429）
+  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      const res = await fetch(rawUrl, { cache: "no-store", headers: rawHeaders });
+      if (res.ok) {
+        const buf = await res.arrayBuffer();
+        if (buf && buf.byteLength > 0) return { buf, via: "raw" };
+        lastErr = "空文件";
+      } else {
+        lastErr = `HTTP ${res.status}`;
+        if (!RETRYABLE_STATUSES.has(res.status)) break;
+      }
+    } catch (err) {
+      lastErr = String(err.message || err);
+    }
+    if (attempt < RETRY_DELAYS_MS.length) {
+      appendLog(`⚠️ ${rel} 拉取遇到 ${lastErr}，${RETRY_DELAYS_MS[attempt]}ms 后重试 (${attempt + 1}/${RETRY_DELAYS_MS.length})...`);
+      await sleep(RETRY_DELAYS_MS[attempt]);
+    }
+  }
+
+  // 2. 自动兜底至 GitHub Contents API（复用现有 host_permissions，无需新增权限）
+  const apiUrl = `https://api.github.com/repos/${repo}/contents/${rel}?ref=${encodeURIComponent(branch)}`;
+  const apiHeaders = { Accept: "application/vnd.github.raw+json" };
+  if (token) apiHeaders.Authorization = `Bearer ${token}`;
+  appendLog(`↪️ 切换 GitHub API 兜底拉取: ${rel}`);
+  const apiRes = await fetch(apiUrl, { cache: "no-store", headers: apiHeaders });
+  if (!apiRes.ok) {
+    throw new Error(`下载 ${rel} 失败 (raw: ${lastErr}, api: HTTP ${apiRes.status})`);
+  }
+  const buf = await apiRes.arrayBuffer();
+  if (!buf || buf.byteLength === 0) throw new Error(`下载的 ${rel} 为空文件，已中止`);
+  return { buf, via: "api" };
+}
+
+async function downloadAllParallel(files, repo, branch, token) {
   const staged = new Map();
-  const headers = token ? { Authorization: `Bearer ${token}` } : {};
   let nextIdx = 0;
   let completed = 0;
 
   async function worker() {
     while (nextIdx < files.length) {
       const rel = files[nextIdx++];
-      const res = await fetch(`${rawBase}/${rel}?_gw=${Date.now()}`, { cache: "no-store", headers });
-      if (!res.ok) throw new Error(`下载 ${rel} 失败 (HTTP ${res.status})`);
-      const buf = await res.arrayBuffer();
-      if (!buf || buf.byteLength === 0) throw new Error(`下载的 ${rel} 为空文件，已中止`);
+      const { buf, via } = await fetchFileWithRetryAndFallback(repo, branch, rel, token);
       staged.set(rel, buf);
       completed += 1;
+      appendLog(`下载 (${completed}/${files.length}): ${rel}${via === "api" ? " [API]" : ""}`);
       setProgress(12 + (completed / files.length) * 60);
     }
   }
@@ -265,7 +309,7 @@ async function runInPlaceSelfUpdate() {
     setProgress(8);
 
     const files = await fetchRemoteFileList(repo, branch, token);
-    const staged = await downloadAllParallel(files, `https://raw.githubusercontent.com/${repo}/${branch}`, token);
+    const staged = await downloadAllParallel(files, repo, branch, token);
 
     const parsedManifest = JSON.parse(new TextDecoder("utf-8").decode(staged.get("manifest.json")));
     if (parsedManifest.manifest_version !== 3 || !parsedManifest.version) {

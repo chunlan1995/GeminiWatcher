@@ -284,6 +284,13 @@ test("popup.js eliminates 2s polling setInterval", () => {
   assert.strictEqual(/setInterval\(/.test(code), false, "popup.js must be event-driven without setInterval polling");
 });
 
+test("updater.js includes exponential backoff retry and GitHub Contents API fallback", () => {
+  const code = fs.readFileSync(path.join(ROOT, "src/updater.js"), "utf8");
+  assert.strictEqual(code.includes("RETRYABLE_STATUSES"), true);
+  assert.strictEqual(code.includes("503"), true);
+  assert.strictEqual(code.includes("api.github.com/repos/${repo}/contents/"), true);
+});
+
 console.log("\n=== 4. Measured Hot-Path Performance Benchmarks ===");
 
 test("parseOptionAnalysisResponse handles 500 noisy replies in < 100ms (>45× faster than v2.5.0)", () => {
