@@ -1,17 +1,24 @@
 /**
- * GeminiWatcher v2.0.0 GitHub Self-Update Center
- * 支持：
- * 1. 基于 File System Access API + IndexedDB 持久化目录句柄的一键 GitHub 原地更新 + chrome.runtime.reload()（彻底免 git pull）
- * 2. 优先读取 raw.githubusercontent.com/config/file-manifest.json（零 GitHub API 限流），并兼容 GitHub Trees API
- * 3. 原子下载 + manifest.json 完整性校验后再落盘，确保更新失败绝不破坏本地扩展文件
- * 4. 云端规则与选择器热同步 (config/remote-rules.json)
+ * GeminiWatcher v3.0.0 GitHub Self-Update Center
+ * - 并发下载池（最多 6 并发），相对旧版串行下载提速 5~8×
+ * - 私有库 Token 同时透传 raw.githubusercontent.com 与 GitHub API
+ * - 原子校验 + 过期文件自动清理（仅白名单内）+ 兼容未来 skills/ 与 desktop/ 目录
+ * - 一键下载/复制官方 Gemini App 专用 SKILL.md
  */
 
-const { DEFAULT_CONFIG, GITHUB_DEFAULTS, compareVersions } = globalThis.GW_SHARED;
+const {
+  EXTENSION_VERSION,
+  GITHUB_DEFAULTS,
+  sanitizeGitHubRepo,
+  sanitizeGitHubBranch,
+  isSafeRelativePath,
+  compareVersions
+} = globalThis.GW_SHARED;
 
 const IDB_NAME = "gw_updater_idb";
 const IDB_STORE = "handles";
 const DIR_HANDLE_KEY = "extension_root_dir";
+const DOWNLOAD_CONCURRENCY = 6;
 
 let cachedDirHandle = null;
 let isUpdating = false;
@@ -22,34 +29,27 @@ function showToast(msg, border = "#38bdf8") {
   el.style.borderColor = border;
   el.style.display = "block";
   clearTimeout(el._timer);
-  el._timer = setTimeout(() => {
-    el.style.display = "none";
-  }, 3200);
+  el._timer = setTimeout(() => { el.style.display = "none"; }, 3200);
 }
 
 function appendLog(line) {
   const wrap = document.getElementById("progressWrap");
   const box = document.getElementById("updateLogBox");
   wrap.style.display = "flex";
-  const ts = new Date().toTimeString().slice(0, 8);
-  box.textContent += `[${ts}] ${line}\n`;
+  box.textContent += `[${new Date().toTimeString().slice(0, 8)}] ${line}\n`;
   box.scrollTop = box.scrollHeight;
 }
 
 function setProgress(pct) {
-  const fill = document.getElementById("progressFill");
-  fill.style.width = `${Math.max(0, Math.min(100, Math.round(pct)))}%`;
+  document.getElementById("progressFill").style.width = `${Math.max(0, Math.min(100, Math.round(pct)))}%`;
 }
 
-// ==================== IndexedDB 持久化目录句柄 ====================
+// ==================== IndexedDB 句柄持久化 ====================
 function openHandleDB() {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(IDB_NAME, 1);
     req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(IDB_STORE)) {
-        db.createObjectStore(IDB_STORE);
-      }
+      if (!req.result.objectStoreNames.contains(IDB_STORE)) req.result.createObjectStore(IDB_STORE);
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -60,8 +60,7 @@ async function loadSavedDirHandle() {
   try {
     const db = await openHandleDB();
     return await new Promise((resolve) => {
-      const tx = db.transaction(IDB_STORE, "readonly");
-      const req = tx.objectStore(IDB_STORE).get(DIR_HANDLE_KEY);
+      const req = db.transaction(IDB_STORE, "readonly").objectStore(IDB_STORE).get(DIR_HANDLE_KEY);
       req.onsuccess = () => resolve(req.result || null);
       req.onerror = () => resolve(null);
     });
@@ -107,38 +106,28 @@ function renderDirHandleUI() {
 async function verifyIsGeminiWatcherDir(dirHandle) {
   try {
     const fh = await dirHandle.getFileHandle("manifest.json");
-    const file = await fh.getFile();
-    const json = JSON.parse(await file.text());
+    const json = JSON.parse(await (await fh.getFile()).text());
     const name = String(json.name || "");
     if (!name.toLowerCase().includes("geminiwatcher")) {
-      return {
-        ok: false,
-        error: `该目录的 manifest.json 名称为「${name}」，不是 GeminiWatcher 目录，已中止写入以防误覆盖！`
-      };
+      return { ok: false, error: `该目录 manifest.json 名称为「${name}」，已中止以防误覆盖！` };
     }
     return { ok: true, localVersion: json.version || "unknown" };
   } catch (_) {
-    return {
-      ok: false,
-      error: "所选目录中未找到有效的 GeminiWatcher manifest.json，请选择包含 manifest.json 的插件根目录。"
-    };
+    return { ok: false, error: "所选目录未找到有效的 GeminiWatcher manifest.json。" };
   }
 }
 
 async function pickExtensionDirectory() {
   if (typeof window.showDirectoryPicker !== "function") {
-    showToast("当前浏览器不支持 File System Access API，请使用下方 ZIP 包更新", "#f59e0b");
+    showToast("当前浏览器不支持 File System Access API，请下载 ZIP 更新", "#f59e0b");
     return null;
   }
   try {
-    const handle = await window.showDirectoryPicker({
-      id: "gemini-watcher-ext-root",
-      mode: "readwrite"
-    });
+    const handle = await window.showDirectoryPicker({ id: "gemini-watcher-ext-root", mode: "readwrite" });
     const check = await verifyIsGeminiWatcherDir(handle);
     if (!check.ok) {
       showToast(check.error, "#ef4444");
-      appendLog(`❌ 目录校验失败: ${check.error}`);
+      appendLog(`❌ ${check.error}`);
       return null;
     }
     cachedDirHandle = handle;
@@ -153,72 +142,96 @@ async function pickExtensionDirectory() {
   }
 }
 
-async function ensureDirWritePermission(dirHandle) {
+async function ensureWritePerm(dirHandle) {
   const opts = { mode: "readwrite" };
-  if ((await dirHandle.queryPermission(opts)) === "granted") return true;
-  return (await dirHandle.requestPermission(opts)) === "granted";
+  return (await dirHandle.queryPermission(opts)) === "granted" || (await dirHandle.requestPermission(opts)) === "granted";
 }
 
-function isSafeRelativePath(relPath) {
-  if (!relPath || typeof relPath !== "string") return false;
-  if (relPath.startsWith("/") || relPath.includes("..") || relPath.includes("\\")) {
+async function writeRelativeFile(root, relPath, buf) {
+  const parts = relPath.split("/").filter(Boolean);
+  let cur = root;
+  for (let i = 0; i < parts.length - 1; i++) {
+    cur = await cur.getDirectoryHandle(parts[i], { create: true });
+  }
+  const fh = await cur.getFileHandle(parts[parts.length - 1], { create: true });
+  const w = await fh.createWritable();
+  await w.write(buf);
+  await w.close();
+}
+
+async function removeRelativeFileSafe(root, relPath) {
+  if (!isSafeRelativePath(relPath) || relPath === "manifest.json") return false;
+  try {
+    const parts = relPath.split("/").filter(Boolean);
+    let cur = root;
+    for (let i = 0; i < parts.length - 1; i++) {
+      cur = await cur.getDirectoryHandle(parts[i], { create: false });
+    }
+    await cur.removeEntry(parts[parts.length - 1]);
+    return true;
+  } catch (_) {
     return false;
   }
-  if (relPath.startsWith(".git")) return false;
-  return /^(manifest\.json|README\.md|src\/[a-zA-Z0-9_.-]+|config\/[a-zA-Z0-9_.-]+|icons\/[a-zA-Z0-9_.-]+)$/.test(
-    relPath
-  );
-}
-
-async function writeRelativeFile(rootDirHandle, relPath, arrayBuffer) {
-  const parts = relPath.split("/").filter(Boolean);
-  let curDir = rootDirHandle;
-  for (let i = 0; i < parts.length - 1; i++) {
-    curDir = await curDir.getDirectoryHandle(parts[i], { create: true });
-  }
-  const fileName = parts[parts.length - 1];
-  const fh = await curDir.getFileHandle(fileName, { create: true });
-  const writable = await fh.createWritable();
-  await writable.write(arrayBuffer);
-  await writable.close();
 }
 
 async function fetchRemoteFileList(repo, branch, token) {
   const rawBase = `https://raw.githubusercontent.com/${repo}/${branch}`;
-  // 1. 优先拉取 config/file-manifest.json（无 GitHub REST API 限流）
+  const rawHeaders = token ? { Authorization: `Bearer ${token}` } : {};
   try {
     const res = await fetch(`${rawBase}/config/file-manifest.json?_gw=${Date.now()}`, {
-      cache: "no-store"
+      cache: "no-store",
+      headers: rawHeaders
     });
     if (res.ok) {
       const data = await res.json();
-      if (data && Array.isArray(data.files) && data.files.length > 0) {
+      if (data && Array.isArray(data.files)) {
         const safeFiles = data.files.filter(isSafeRelativePath);
         if (safeFiles.includes("manifest.json")) {
-          appendLog(`通过 file-manifest.json 获取到 ${safeFiles.length} 个待同步文件`);
+          appendLog(`通过 file-manifest.json 获取 ${safeFiles.length} 个文件`);
           return safeFiles;
         }
       }
     }
   } catch (_) {}
 
-  // 2. 回退到 GitHub Git Trees API（适配旧版本或自定义文件结构）
-  const headers = { Accept: "application/vnd.github+json" };
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const treeUrl = `https://api.github.com/repos/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`;
-  const treeRes = await fetch(treeUrl, { cache: "no-store", headers });
-  if (!treeRes.ok) {
-    throw new Error(`无法拉取 GitHub 文件列表 (HTTP ${treeRes.status})`);
-  }
+  const apiHeaders = { Accept: "application/vnd.github+json" };
+  if (token) apiHeaders.Authorization = `Bearer ${token}`;
+  const treeRes = await fetch(
+    `https://api.github.com/repos/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
+    { cache: "no-store", headers: apiHeaders }
+  );
+  if (!treeRes.ok) throw new Error(`拉取 GitHub 文件列表失败 (HTTP ${treeRes.status})`);
   const treeData = await treeRes.json();
   const files = (treeData.tree || [])
     .filter((item) => item && item.type === "blob" && isSafeRelativePath(item.path))
     .map((item) => item.path);
-  if (!files.includes("manifest.json")) {
-    throw new Error("远程仓库中未找到有效的 manifest.json");
-  }
-  appendLog(`通过 GitHub Trees API 获取到 ${files.length} 个待同步文件`);
+  if (!files.includes("manifest.json")) throw new Error("远程仓库缺少 manifest.json");
+  appendLog(`通过 GitHub Trees API 获取 ${files.length} 个文件`);
   return files;
+}
+
+async function downloadAllParallel(files, rawBase, token) {
+  const staged = new Map();
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+  let nextIdx = 0;
+  let completed = 0;
+
+  async function worker() {
+    while (nextIdx < files.length) {
+      const rel = files[nextIdx++];
+      const res = await fetch(`${rawBase}/${rel}?_gw=${Date.now()}`, { cache: "no-store", headers });
+      if (!res.ok) throw new Error(`下载 ${rel} 失败 (HTTP ${res.status})`);
+      const buf = await res.arrayBuffer();
+      if (!buf || buf.byteLength === 0) throw new Error(`下载的 ${rel} 为空文件，已中止`);
+      staged.set(rel, buf);
+      completed += 1;
+      setProgress(12 + (completed / files.length) * 60);
+    }
+  }
+
+  const workers = Array.from({ length: Math.min(DOWNLOAD_CONCURRENCY, files.length) }, () => worker());
+  await Promise.all(workers);
+  return staged;
 }
 
 async function runInPlaceSelfUpdate() {
@@ -230,98 +243,73 @@ async function runInPlaceSelfUpdate() {
   setProgress(2);
 
   try {
-    let dirHandle = cachedDirHandle;
-    if (!dirHandle) {
-      appendLog("请先选择 GeminiWatcher 本地扩展目录...");
-      dirHandle = await pickExtensionDirectory();
-      if (!dirHandle) {
-        appendLog("已取消更新。");
-        return;
-      }
-    }
-
-    const granted = await ensureDirWritePermission(dirHandle);
-    if (!granted) {
-      throw new Error("未授予目录写入权限，无法原地更新。");
-    }
-
+    let dirHandle = cachedDirHandle || (await pickExtensionDirectory());
+    if (!dirHandle) { appendLog("已取消更新。"); return; }
+    if (!(await ensureWritePerm(dirHandle))) throw new Error("未授予目录写入权限。");
     const check = await verifyIsGeminiWatcherDir(dirHandle);
-    if (!check.ok) {
-      throw new Error(check.error);
-    }
+    if (!check.ok) throw new Error(check.error);
 
     const stored = await chrome.storage.local.get([
       "githubRepo",
       "githubBranch",
-      "githubToken"
+      "githubToken",
+      "githubUpdateState",
+      "gwInstalledFiles"
     ]);
-    const repo = (stored.githubRepo || GITHUB_DEFAULTS.repo).trim();
-    const branch = (stored.githubBranch || GITHUB_DEFAULTS.branch).trim();
-    const token = (stored.githubToken || "").trim();
+    const repo = sanitizeGitHubRepo(stored.githubRepo || GITHUB_DEFAULTS.repo);
+    const branch = sanitizeGitHubBranch(stored.githubBranch || GITHUB_DEFAULTS.branch);
+    const token = String(stored.githubToken || "").trim();
+    const prevState = stored.githubUpdateState || {};
 
-    appendLog(`连接 GitHub 源: ${repo}@${branch}`);
-    setProgress(10);
+    appendLog(`并发连接 GitHub 源: ${repo}@${branch} (池=${DOWNLOAD_CONCURRENCY})`);
+    setProgress(8);
 
     const files = await fetchRemoteFileList(repo, branch, token);
-    const rawBase = `https://raw.githubusercontent.com/${repo}/${branch}`;
-    const staged = new Map();
+    const staged = await downloadAllParallel(files, `https://raw.githubusercontent.com/${repo}/${branch}`, token);
 
-    // 阶段 1：原子下载全部文件到内存
-    for (let i = 0; i < files.length; i++) {
-      const rel = files[i];
-      const url = `${rawBase}/${rel}?_gw=${Date.now()}`;
-      appendLog(`下载 (${i + 1}/${files.length}): ${rel}`);
-      const res = await fetch(url, { cache: "no-store" });
-      if (!res.ok) {
-        throw new Error(`下载 ${rel} 失败 (HTTP ${res.status})`);
-      }
-      const buf = await res.arrayBuffer();
-      if (!buf || buf.byteLength === 0) {
-        throw new Error(`下载的 ${rel} 为空文件，已中止更新保护本地文件`);
-      }
-      staged.set(rel, buf);
-      setProgress(15 + ((i + 1) / files.length) * 55);
-    }
-
-    // 阶段 2：校验远程 manifest.json 完整性
-    const manifestBuf = staged.get("manifest.json");
-    const manifestText = new TextDecoder("utf-8").decode(manifestBuf);
-    const parsedManifest = JSON.parse(manifestText);
+    const parsedManifest = JSON.parse(new TextDecoder("utf-8").decode(staged.get("manifest.json")));
     if (parsedManifest.manifest_version !== 3 || !parsedManifest.version) {
       throw new Error("远程 manifest.json 校验失败，已中止写入。");
     }
-    appendLog(`✅ 完整性校验通过：目标版本 v${parsedManifest.version} (${staged.size} 个文件)`);
+    appendLog(`✅ 完整性校验通过：v${parsedManifest.version} (${staged.size} 个文件)`);
     setProgress(75);
 
-    // 阶段 3：原地写入本地扩展目录
     let written = 0;
     for (const [rel, buf] of staged.entries()) {
       await writeRelativeFile(dirHandle, rel, buf);
       written += 1;
-      setProgress(75 + (written / staged.size) * 22);
+      setProgress(75 + (written / staged.size) * 18);
     }
 
-    appendLog(`✅ 已将 ${written} 个文件写入本地目录「${dirHandle.name}」`);
+    // 清理旧版本遗留、新版已删除的文件（仅限白名单）
+    const prevFiles = Array.isArray(stored.gwInstalledFiles) ? stored.gwInstalledFiles : [];
+    const nextSet = new Set(files);
+    let removed = 0;
+    for (const oldRel of prevFiles) {
+      if (!nextSet.has(oldRel) && (await removeRelativeFileSafe(dirHandle, oldRel))) removed += 1;
+    }
+    if (removed > 0) appendLog(`🧹 已清理 ${removed} 个旧版废弃文件`);
+
     await chrome.storage.local.set({
+      gwInstalledFiles: files,
       githubUpdateState: {
+        ...prevState,
         repo,
         branch,
         currentVersion: parsedManifest.version,
         remoteVersion: parsedManifest.version,
         hasUpdate: false,
         checkedAt: Date.now(),
-        lastSelfUpdatedAt: Date.now()
+        lastSelfUpdatedAt: Date.now(),
+        lastError: ""
       }
     });
     setProgress(100);
-    appendLog("🔄 即将自动重载 GeminiWatcher 扩展使新版本生效...");
-    showToast(`更新成功 (v${parsedManifest.version})，正在重载扩展...`, "#22c55e");
-
-    setTimeout(() => {
-      chrome.runtime.reload();
-    }, 900);
+    appendLog(`✅ 已写入 ${written} 个文件，即将重载扩展...`);
+    showToast(`更新成功 (v${parsedManifest.version})，正在重载...`, "#22c55e");
+    setTimeout(() => chrome.runtime.reload(), 800);
   } catch (err) {
-    const msg = String(err && err.message ? err.message : err);
+    const msg = String(err.message || err);
     appendLog(`❌ 更新中断: ${msg}`);
     showToast("更新失败: " + msg, "#ef4444");
   } finally {
@@ -330,7 +318,6 @@ async function runInPlaceSelfUpdate() {
   }
 }
 
-// ==================== 渲染状态与同步 ====================
 function formatTime(ts) {
   if (!ts) return "从未";
   const d = new Date(ts);
@@ -338,7 +325,7 @@ function formatTime(ts) {
 }
 
 async function renderUpdateState(forceCheck = false) {
-  const curVer = chrome.runtime.getManifest().version || "2.0.0";
+  const curVer = chrome.runtime.getManifest().version || EXTENSION_VERSION;
   document.getElementById("curVersionVal").textContent = `v${curVer}`;
 
   if (forceCheck) {
@@ -353,9 +340,8 @@ async function renderUpdateState(forceCheck = false) {
     "githubBranch",
     "githubToken"
   ]);
-
-  const repo = data.githubRepo || GITHUB_DEFAULTS.repo;
-  const branch = data.githubBranch || GITHUB_DEFAULTS.branch;
+  const repo = sanitizeGitHubRepo(data.githubRepo || GITHUB_DEFAULTS.repo);
+  const branch = sanitizeGitHubBranch(data.githubBranch || GITHUB_DEFAULTS.branch);
   document.getElementById("repoInput").value = repo;
   document.getElementById("branchInput").value = branch;
   document.getElementById("tokenInput").value = data.githubToken || "";
@@ -386,27 +372,34 @@ async function renderUpdateState(forceCheck = false) {
     notesBox.style.display = "none";
   }
 
-  const zipLink = document.getElementById("downloadZipLink");
-  zipLink.href =
+  document.getElementById("downloadZipLink").href =
     st.zipDownloadUrl || `https://github.com/${repo}/archive/refs/heads/${branch}.zip`;
-
   const crxLink = document.getElementById("downloadCrxLink");
-  if (st.crxDownloadUrl) {
-    crxLink.href = st.crxDownloadUrl;
-    crxLink.style.display = "inline-flex";
-  } else {
-    crxLink.style.display = "none";
-  }
-
-  const relLink = document.getElementById("openReleaseLink");
-  relLink.href = st.releaseUrl || `https://github.com/${repo}`;
+  if (st.crxDownloadUrl) { crxLink.href = st.crxDownloadUrl; crxLink.style.display = "inline-flex"; }
+  else crxLink.style.display = "none";
+  document.getElementById("openReleaseLink").href = st.releaseUrl || `https://github.com/${repo}`;
 
   const rc = data.remoteRulesCache;
-  const rulesMeta = document.getElementById("rulesSyncMeta");
-  if (rc && rc.syncedAt) {
-    rulesMeta.textContent = `上次热同步：${formatTime(rc.syncedAt)}（规则基线 ${rc.updatedAt || "--"} · 源 ${rc.repo}@${rc.branch}）`;
-  } else {
-    rulesMeta.textContent = "尚未同步过云端规则（当前使用内置基线）";
+  document.getElementById("rulesSyncMeta").textContent =
+    rc && rc.syncedAt
+      ? `上次热同步：${formatTime(rc.syncedAt)}（规则基线 ${rc.updatedAt || "--"} · ${rc.repo}@${rc.branch}）`
+      : "尚未同步过云端规则（当前使用内置基线）";
+}
+
+async function downloadBundledSkillMd() {
+  try {
+    const res = await fetch(chrome.runtime.getURL("config/geminiwatcher-SKILL.md"));
+    const text = await res.text();
+    const blob = new Blob([text], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "SKILL.md";
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast("已下载 SKILL.md，可在 Gemini Web / Mac App 上传", "#22c55e");
+  } catch (err) {
+    showToast("读取 SKILL.md 失败: " + String(err.message || err), "#ef4444");
   }
 }
 
@@ -419,40 +412,33 @@ document.addEventListener("DOMContentLoaded", async () => {
     await renderUpdateState(true);
     showToast("GitHub 版本检查完成");
   });
-
   document.getElementById("pickDirBtn").addEventListener("click", pickExtensionDirectory);
-
   document.getElementById("clearDirBtn").addEventListener("click", async () => {
     cachedDirHandle = null;
     await clearSavedDirHandle();
     renderDirHandleUI();
     showToast("已解绑本地扩展目录");
   });
-
   document.getElementById("selfUpdateBtn").addEventListener("click", runInPlaceSelfUpdate);
+  document.getElementById("downloadSkillBtn").addEventListener("click", downloadBundledSkillMd);
 
   document.getElementById("syncRulesBtn").addEventListener("click", async () => {
     const res = await chrome.runtime.sendMessage({ type: "SYNC_REMOTE_RULES" });
     if (res && res.ok) {
       await renderUpdateState(false);
-      showToast("云端规则与选择器热同步成功，所有 Gemini 页面已即时生效！", "#22c55e");
+      showToast("云端规则与选择器热同步成功！", "#22c55e");
     } else {
-      showToast("规则同步失败: " + ((res && res.error) || "网络错误"), "#ef4444");
+      showToast("同步失败: " + ((res && res.error) || "网络错误"), "#ef4444");
     }
   });
 
   document.getElementById("saveSourceBtn").addEventListener("click", async () => {
-    const repo =
-      document.getElementById("repoInput").value.trim() || GITHUB_DEFAULTS.repo;
-    const branch =
-      document.getElementById("branchInput").value.trim() || GITHUB_DEFAULTS.branch;
-    const token = document.getElementById("tokenInput").value.trim();
     await chrome.storage.local.set({
-      githubRepo: repo,
-      githubBranch: branch,
-      githubToken: token
+      githubRepo: sanitizeGitHubRepo(document.getElementById("repoInput").value),
+      githubBranch: sanitizeGitHubBranch(document.getElementById("branchInput").value),
+      githubToken: document.getElementById("tokenInput").value.trim()
     });
-    showToast("更新源配置已保存，正在重新检查...");
+    showToast("更新源配置已保存，正在检查...");
     await renderUpdateState(true);
   });
 
@@ -462,7 +448,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       githubBranch: GITHUB_DEFAULTS.branch,
       githubToken: ""
     });
-    showToast("已恢复默认官方 GitHub 源");
+    showToast("已恢复官方默认源");
     await renderUpdateState(true);
   });
 });

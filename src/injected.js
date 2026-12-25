@@ -1,26 +1,35 @@
 /**
- * GeminiWatcher v2.5.0 MAIN-World Zero-Backpressure Stream Monitor
- * 真实、无背压监听当前会话本身的 Gemini 上游流 (Fetch ReadableStream + XMLHttpRequest)：
- * - Fetch 绝不使用 response.clone() / tee()，仅对 response.body.getReader() 做透明透传包装：
- *   当页面自身读取每个 chunk 时被动统计字节与结束事件，零内存缓冲、零背压、绝不挂死流。
- * - XHR 采用被动事件监听 (progress / loadend / error / abort)。
- * - 携带当前路径 convId，防止切换会话后旧流事件污染新会话。
- * - 区分主对话流 (StreamGenerate / BardFrontendService) 与辅助 RPC (batchexecute)。
+ * GeminiWatcher v3.0.0 MAIN-World Zero-Backpressure Stream & Route Monitor
+ * - 零 clone / 零 tee / 零内存缓冲，完整覆盖 Fetch ReadableStream 全消费路径：
+ *   getReader() / values() / [Symbol.asyncIterator]() / pipeThrough() / pipeTo() / text() / arrayBuffer() / json() / blob()
+ * - 仅向当前 location.origin 派发 postMessage（不再使用 "*"）
+ * - 监听 history.pushState / replaceState / popstate 瞬时广播 ROUTE_CHANGE，消除轮询 pathname
+ * - 识别 /app/<id>、/agent、/tasks、/customize、/skills 路由，非聊天页不误记会话流
  */
 (() => {
   if (window.__GEMINI_WATCHER_PROBE_INSTALLED__) return;
   window.__GEMINI_WATCHER_PROBE_INSTALLED__ = true;
 
   const SOURCE = "GEMINI_WATCHER_NET";
+  const TARGET_ORIGIN =
+    location.origin && location.origin !== "null" ? location.origin : "https://gemini.google.com";
   const activeChatStreams = new Set();
 
-  function getCurrentConvId() {
-    try {
-      const m = location.pathname.match(/\/app\/([a-zA-Z0-9_-]+)/);
-      return m ? m[1] : "";
-    } catch (_) {
-      return "";
+  function parseRoute(pathname) {
+    const clean = String(pathname || "/").split("?")[0].split("#")[0];
+    const appMatch = clean.match(/^\/app\/([a-zA-Z0-9_-]+)/);
+    if (appMatch) return { kind: "chat", convId: appMatch[1], isChat: true };
+    if (clean === "/" || clean === "/app" || clean === "/app/") {
+      return { kind: "draft", convId: "", isChat: true };
     }
+    if (/^\/(?:customize|skills|gems|settings|extensions|plugins|apps)(?:\/|$)/i.test(clean)) {
+      return { kind: "settings", convId: "", isChat: false };
+    }
+    const agentMatch = clean.match(/^\/(agent|tasks)(?:\/([a-zA-Z0-9_-]+))?/i);
+    if (agentMatch) {
+      return { kind: agentMatch[1].toLowerCase(), convId: agentMatch[2] || "", isChat: false };
+    }
+    return { kind: "other", convId: "", isChat: false };
   }
 
   function isGeminiRpcUrl(url) {
@@ -35,44 +44,63 @@
 
   function isStreamGenerateUrl(url) {
     if (!url || typeof url !== "string") return false;
-    return (
-      url.includes("StreamGenerate") ||
-      url.includes("BardFrontendService")
-    );
+    return url.includes("StreamGenerate") || url.includes("BardFrontendService");
   }
 
   function emit(type, payload = {}) {
+    const route = parseRoute(location.pathname);
     try {
       window.postMessage(
         {
           source: SOURCE,
           type,
           ts: Date.now(),
-          convId: getCurrentConvId(),
+          convId: route.convId,
+          routeKind: route.kind,
+          isChatRoute: route.isChat,
           activeStreams: activeChatStreams.size,
           ...payload
         },
-        "*"
+        TARGET_ORIGIN
       );
     } catch (_) {}
   }
 
-  // ==================== 1. 被动监听 XMLHttpRequest ====================
+  // ==================== 1. SPA 路由变更瞬时通知 ====================
+  let lastPath = location.pathname;
+  function notifyRouteIfChanged() {
+    if (location.pathname === lastPath) return;
+    lastPath = location.pathname;
+    emit("ROUTE_CHANGE", { pathname: lastPath });
+  }
+  for (const method of ["pushState", "replaceState"]) {
+    const orig = history[method];
+    if (typeof orig === "function") {
+      history[method] = function (...args) {
+        const ret = orig.apply(this, args);
+        notifyRouteIfChanged();
+        return ret;
+      };
+    }
+  }
+  window.addEventListener("popstate", notifyRouteIfChanged, { passive: true });
+
+  // ==================== 2. 被动监听 XMLHttpRequest ====================
   const origOpen = XMLHttpRequest.prototype.open;
   const origSend = XMLHttpRequest.prototype.send;
 
   XMLHttpRequest.prototype.open = function (method, url, ...rest) {
     this.__gw_url = typeof url === "string" ? url : String(url || "");
-    this.__gw_method = method;
     return origOpen.call(this, method, url, ...rest);
   };
 
   XMLHttpRequest.prototype.send = function (...args) {
     const url = this.__gw_url || "";
     if (isGeminiRpcUrl(url)) {
+      const route = parseRoute(location.pathname);
+      const isChatStream = isStreamGenerateUrl(url) && route.isChat;
       const reqId = "xhr_" + Math.random().toString(36).slice(2, 9);
-      const isChatStream = isStreamGenerateUrl(url);
-      const streamConvId = getCurrentConvId();
+      const streamConvId = route.convId;
       const startTs = Date.now();
       let firstByteTs = 0;
       let lastLoaded = 0;
@@ -81,15 +109,10 @@
 
       if (isChatStream) {
         activeChatStreams.add(reqId);
-        emit("UPSTREAM_START", {
-          reqId,
-          convId: streamConvId,
-          transport: "XHR",
-          endpoint: "StreamGenerate"
-        });
+        emit("UPSTREAM_START", { reqId, convId: streamConvId, transport: "XHR" });
       }
 
-      const finishStream = (eventType, extra = {}) => {
+      const finish = (eventType, extra = {}) => {
         if (settled) return;
         settled = true;
         if (isChatStream) {
@@ -104,7 +127,7 @@
             isChatStream: true,
             ...extra
           });
-        } else if (eventType === "UPSTREAM_END") {
+        } else if (eventType === "UPSTREAM_END" && route.isChat) {
           emit("UPSTREAM_RPC_ACTIVITY", {
             reqId,
             convId: streamConvId,
@@ -127,17 +150,13 @@
 
       this.addEventListener("progress", (e) => {
         const now = Date.now();
-        const loaded =
-          typeof e.loaded === "number"
-            ? e.loaded
-            : this.responseText
-            ? this.responseText.length
-            : 0;
+        const loaded = typeof e.loaded === "number" ? e.loaded : 0;
         const deltaBytes = Math.max(0, loaded - lastLoaded);
         lastLoaded = loaded;
+        if (!deltaBytes) return;
 
         if (!isChatStream) {
-          if (deltaBytes > 0 && now - lastChunkEmitTs >= 800) {
+          if (route.isChat && now - lastChunkEmitTs >= 1000) {
             lastChunkEmitTs = now;
             emit("UPSTREAM_RPC_ACTIVITY", {
               reqId,
@@ -150,15 +169,15 @@
           return;
         }
 
-        if (!firstByteTs && deltaBytes > 0) firstByteTs = now;
-        if (deltaBytes > 0 && (now - lastChunkEmitTs >= 250 || loaded === deltaBytes)) {
+        if (!firstByteTs) firstByteTs = now;
+        if (now - lastChunkEmitTs >= 300 || loaded === deltaBytes) {
           lastChunkEmitTs = now;
           emit("UPSTREAM_CHUNK", {
             reqId,
             convId: streamConvId,
             transport: "XHR",
             status: this.status || 200,
-            ttfbMs: firstByteTs ? firstByteTs - startTs : 0,
+            ttfbMs: firstByteTs - startTs,
             totalBytes: loaded,
             deltaBytes
           });
@@ -167,246 +186,305 @@
 
       this.addEventListener("loadend", () => {
         const ok = this.status >= 200 && this.status < 400;
-        finishStream(ok ? "UPSTREAM_END" : "UPSTREAM_ERROR", {
-          status: this.status
-        });
+        finish(ok ? "UPSTREAM_END" : "UPSTREAM_ERROR", { status: this.status });
       });
-
-      this.addEventListener("error", () => {
-        finishStream("UPSTREAM_ERROR", {
-          status: this.status || 0,
-          reason: "XHR Network Error"
-        });
-      });
-
-      this.addEventListener("timeout", () => {
-        finishStream("UPSTREAM_ERROR", {
-          status: this.status || 0,
-          reason: "XHR Timeout"
-        });
-      });
-
-      this.addEventListener("abort", () => {
-        finishStream("UPSTREAM_ABORT", { status: this.status || 0 });
-      });
+      this.addEventListener("error", () =>
+        finish("UPSTREAM_ERROR", { status: this.status || 0, reason: "XHR Network Error" })
+      );
+      this.addEventListener("timeout", () =>
+        finish("UPSTREAM_ERROR", { status: this.status || 0, reason: "XHR Timeout" })
+      );
+      this.addEventListener("abort", () =>
+        finish("UPSTREAM_ABORT", { status: this.status || 0 })
+      );
     }
     return origSend.apply(this, args);
   };
 
-  // ==================== 2. 透明透传监听 window.fetch (零 clone / 零背压) ====================
+  // ==================== 3. 全路径透明透传 window.fetch ====================
   const origFetch = window.fetch;
-  if (typeof origFetch === "function") {
-    window.fetch = async function (...args) {
-      let url = "";
-      try {
-        const input = args[0];
-        url = typeof input === "string" ? input : (input && input.url) || "";
-      } catch (_) {}
+  if (typeof origFetch !== "function") return;
 
-      if (!isGeminiRpcUrl(url)) {
-        return origFetch.apply(this, args);
+  function estimateChunkBytes(value) {
+    if (!value) return 0;
+    if (typeof value.byteLength === "number") return value.byteLength;
+    if (typeof value.length === "number") return value.length;
+    return 1;
+  }
+
+  window.fetch = async function (...args) {
+    let url = "";
+    try {
+      const input = args[0];
+      url = typeof input === "string" ? input : (input && input.url) || "";
+    } catch (_) {}
+
+    if (!isGeminiRpcUrl(url)) {
+      return origFetch.apply(this, args);
+    }
+
+    const route = parseRoute(location.pathname);
+    const isChatStream = isStreamGenerateUrl(url) && route.isChat;
+    const reqId = "fetch_" + Math.random().toString(36).slice(2, 9);
+    const streamConvId = route.convId;
+    const startTs = Date.now();
+
+    if (!isChatStream) {
+      const res = await origFetch.apply(this, args);
+      if (res && res.ok && route.isChat) {
+        emit("UPSTREAM_RPC_ACTIVITY", {
+          reqId,
+          convId: streamConvId,
+          transport: "FETCH",
+          status: res.status
+        });
       }
+      return res;
+    }
 
-      const isChatStream = isStreamGenerateUrl(url);
-      const streamConvId = getCurrentConvId();
-      const reqId = "fetch_" + Math.random().toString(36).slice(2, 9);
-      const startTs = Date.now();
+    activeChatStreams.add(reqId);
+    emit("UPSTREAM_START", { reqId, convId: streamConvId, transport: "FETCH" });
 
-      if (!isChatStream) {
-        try {
-          const res = await origFetch.apply(this, args);
-          if (res && res.ok) {
-            emit("UPSTREAM_RPC_ACTIVITY", {
-              reqId,
-              convId: streamConvId,
-              transport: "FETCH",
-              status: res.status
-            });
-          }
-          return res;
-        } catch (err) {
-          throw err;
-        }
+    let settled = false;
+    let firstByteTs = 0;
+    let totalBytes = 0;
+    let lastChunkEmitTs = 0;
+    let consumerAttached = false;
+    let unreadTimer = null;
+
+    const clearUnreadTimer = () => {
+      if (unreadTimer) {
+        clearTimeout(unreadTimer);
+        unreadTimer = null;
       }
+    };
 
-      activeChatStreams.add(reqId);
-      emit("UPSTREAM_START", {
+    const finish = (eventType, extra = {}) => {
+      if (settled) return;
+      settled = true;
+      clearUnreadTimer();
+      activeChatStreams.delete(reqId);
+      emit(eventType, {
         reqId,
         convId: streamConvId,
         transport: "FETCH",
-        endpoint: "StreamGenerate"
+        durationMs: Date.now() - startTs,
+        ttfbMs: firstByteTs ? firstByteTs - startTs : Date.now() - startTs,
+        totalBytes,
+        isChatStream: true,
+        ...extra
+      });
+    };
+
+    const recordChunk = (val, status) => {
+      const delta = estimateChunkBytes(val);
+      if (!delta) return;
+      totalBytes += delta;
+      const now = Date.now();
+      if (!firstByteTs) firstByteTs = now;
+      if (now - lastChunkEmitTs >= 300 || totalBytes === delta) {
+        lastChunkEmitTs = now;
+        emit("UPSTREAM_CHUNK", {
+          reqId,
+          convId: streamConvId,
+          transport: "FETCH",
+          status,
+          ttfbMs: firstByteTs - startTs,
+          totalBytes,
+          deltaBytes: delta
+        });
+      }
+    };
+
+    const handleReadError = (err, status) => {
+      const isAbort =
+        err && (err.name === "AbortError" || /abort/i.test(String(err.message || "")));
+      finish(isAbort ? "UPSTREAM_ABORT" : "UPSTREAM_ERROR", {
+        status,
+        reason: String(err && err.message ? err.message : err)
+      });
+    };
+
+    try {
+      const response = await origFetch.apply(this, args);
+      const ttfbMs = Date.now() - startTs;
+      emit("UPSTREAM_HEADERS", {
+        reqId,
+        convId: streamConvId,
+        transport: "FETCH",
+        status: response.status,
+        ttfbMs
       });
 
-      let settled = false;
-      let firstByteTs = 0;
-      let totalBytes = 0;
-      let lastChunkEmitTs = 0;
+      if (!response.ok) {
+        finish("UPSTREAM_ERROR", { status: response.status, reason: `HTTP ${response.status}` });
+        return response;
+      }
 
-      const finishFetchStream = (eventType, extra = {}) => {
-        if (settled) return;
-        settled = true;
-        activeChatStreams.delete(reqId);
-        emit(eventType, {
-          reqId,
-          convId: streamConvId,
-          transport: "FETCH",
-          durationMs: Date.now() - startTs,
-          ttfbMs: firstByteTs ? firstByteTs - startTs : Date.now() - startTs,
-          totalBytes,
-          isChatStream: true,
-          ...extra
-        });
-      };
+      const body = response.body;
+      if (!body || typeof body.getReader !== "function") {
+        finish("UPSTREAM_END", { status: response.status });
+        return response;
+      }
 
       try {
-        const response = await origFetch.apply(this, args);
-        const ttfbMs = Date.now() - startTs;
-        emit("UPSTREAM_HEADERS", {
-          reqId,
-          convId: streamConvId,
-          transport: "FETCH",
-          status: response.status,
-          ttfbMs
-        });
+        // A. 透传 getReader()
+        const origGetReader = body.getReader.bind(body);
+        body.getReader = function (...rArgs) {
+          const reader = origGetReader(...rArgs);
+          if (!reader || typeof reader.read !== "function") return reader;
+          consumerAttached = true;
+          clearUnreadTimer();
 
-        if (!response.ok) {
-          finishFetchStream("UPSTREAM_ERROR", {
-            status: response.status,
-            reason: `HTTP ${response.status}`
-          });
-          return response;
-        }
+          const origRead = reader.read.bind(reader);
+          reader.read = function () {
+            return origRead().then(
+              (result) => {
+                if (result && result.done) finish("UPSTREAM_END", { status: response.status });
+                else if (result && result.value) recordChunk(result.value, response.status);
+                return result;
+              },
+              (err) => {
+                handleReadError(err, response.status);
+                throw err;
+              }
+            );
+          };
 
-        const body = response.body;
-        if (!body || typeof body.getReader !== "function") {
-          finishFetchStream("UPSTREAM_END", { status: response.status });
-          return response;
-        }
+          if (typeof reader.cancel === "function") {
+            const origCancel = reader.cancel.bind(reader);
+            reader.cancel = function (...cArgs) {
+              finish("UPSTREAM_ABORT", { status: response.status });
+              return origCancel(...cArgs);
+            };
+          }
+          return reader;
+        };
 
-        // 仅包装当前 response.body 实例的 getReader()，不创建分流、不缓冲任何字节
-        let readerAttached = false;
-        try {
-          const origGetReader = body.getReader.bind(body);
-          body.getReader = function (...rArgs) {
-            const reader = origGetReader(...rArgs);
-            if (!reader || typeof reader.read !== "function") return reader;
-            readerAttached = true;
-
-            const origRead = reader.read.bind(reader);
-            reader.read = function () {
-              return origRead().then(
-                (result) => {
-                  if (result && result.done) {
-                    finishFetchStream("UPSTREAM_END", { status: response.status });
-                  } else if (result && result.value) {
-                    const delta =
-                      typeof result.value.byteLength === "number"
-                        ? result.value.byteLength
-                        : typeof result.value.length === "number"
-                        ? result.value.length
-                        : 1;
-                    totalBytes += delta;
-                    const now = Date.now();
-                    if (!firstByteTs && delta > 0) firstByteTs = now;
-                    if (
-                      delta > 0 &&
-                      (now - lastChunkEmitTs >= 250 || totalBytes === delta)
-                    ) {
-                      lastChunkEmitTs = now;
-                      emit("UPSTREAM_CHUNK", {
-                        reqId,
-                        convId: streamConvId,
-                        transport: "FETCH",
-                        status: response.status,
-                        ttfbMs: firstByteTs ? firstByteTs - startTs : 0,
-                        totalBytes,
-                        deltaBytes: delta
-                      });
-                    }
-                  }
-                  return result;
+        // B. 透传 values() 与 [Symbol.asyncIterator]()（适配 for-await-of 消费路径）
+        const wrapAsyncIterator = (origIterFn) =>
+          function (...iArgs) {
+            consumerAttached = true;
+            clearUnreadTimer();
+            const iter = origIterFn.apply(this, iArgs);
+            if (!iter || typeof iter.next !== "function") return iter;
+            const origNext = iter.next.bind(iter);
+            iter.next = function (...nArgs) {
+              return origNext(...nArgs).then(
+                (res) => {
+                  if (res && res.done) finish("UPSTREAM_END", { status: response.status });
+                  else if (res && res.value) recordChunk(res.value, response.status);
+                  return res;
                 },
                 (err) => {
-                  const isAbort =
-                    err &&
-                    (err.name === "AbortError" ||
-                      /abort/i.test(String(err.message || "")));
-                  finishFetchStream(isAbort ? "UPSTREAM_ABORT" : "UPSTREAM_ERROR", {
-                    status: response.status,
-                    reason: String(err && err.message ? err.message : err)
-                  });
+                  handleReadError(err, response.status);
                   throw err;
                 }
               );
             };
-
-            if (typeof reader.cancel === "function") {
-              const origCancel = reader.cancel.bind(reader);
-              reader.cancel = function (...cArgs) {
-                finishFetchStream("UPSTREAM_ABORT", { status: response.status });
-                return origCancel(...cArgs);
-              };
-            }
-
-            return reader;
+            return iter;
           };
 
-          // 兜底：若页面使用 response.text()/arrayBuffer() 而未调用 getReader()，在消费完成后及时结束计数
-          for (const methodName of ["text", "arrayBuffer", "json", "blob"]) {
-            if (typeof response[methodName] === "function") {
-              const origMethod = response[methodName].bind(response);
-              response[methodName] = function (...mArgs) {
-                return origMethod(...mArgs).then(
-                  (val) => {
-                    const len =
-                      typeof val === "string"
-                        ? val.length
-                        : val && typeof val.byteLength === "number"
-                        ? val.byteLength
-                        : val && typeof val.size === "number"
-                        ? val.size
-                        : 0;
-                    if (len > totalBytes) totalBytes = len;
-                    finishFetchStream("UPSTREAM_END", { status: response.status });
-                    return val;
-                  },
-                  (err) => {
-                    finishFetchStream("UPSTREAM_ERROR", {
-                      status: response.status,
-                      reason: String(err && err.message ? err.message : err)
-                    });
-                    throw err;
-                  }
-                );
-              };
-            }
-          }
-
-          // 若 15s 后仍未以任何方式读取 body，避免 activeChatStreams 永久泄漏
-          setTimeout(() => {
-            if (!readerAttached && !settled && !body.locked) {
-              finishFetchStream("UPSTREAM_END", {
-                status: response.status,
-                unreadFallback: true
-              });
-            }
-          }, 15000);
-        } catch (_) {
-          // 极少数只读属性环境下优雅降级，绝不破坏原始 Response
-          finishFetchStream("UPSTREAM_END", { status: response.status });
+        if (typeof body.values === "function") {
+          body.values = wrapAsyncIterator(body.values.bind(body));
+        }
+        if (typeof Symbol !== "undefined" && typeof body[Symbol.asyncIterator] === "function") {
+          body[Symbol.asyncIterator] = wrapAsyncIterator(body[Symbol.asyncIterator].bind(body));
         }
 
-        return response;
-      } catch (err) {
-        const isAbort =
-          err &&
-          (err.name === "AbortError" || /abort/i.test(String(err.message || "")));
-        finishFetchStream(isAbort ? "UPSTREAM_ABORT" : "UPSTREAM_ERROR", {
-          status: 0,
-          reason: String(err && err.message ? err.message : err)
-        });
-        throw err;
+        // C. 透传 pipeThrough() / pipeTo()（防止 TransformStream 绕过 getReader 触发 15s 误结束）
+        if (typeof body.pipeThrough === "function") {
+          const origPipeThrough = body.pipeThrough.bind(body);
+          body.pipeThrough = function (...pArgs) {
+            consumerAttached = true;
+            clearUnreadTimer();
+            const piped = origPipeThrough(...pArgs);
+            if (piped && typeof piped.getReader === "function") {
+              const origPipedReader = piped.getReader.bind(piped);
+              piped.getReader = function (...rpArgs) {
+                const reader = origPipedReader(...rpArgs);
+                if (!reader || typeof reader.read !== "function") return reader;
+                const origRead = reader.read.bind(reader);
+                reader.read = function () {
+                  return origRead().then(
+                    (res) => {
+                      if (res && res.done) finish("UPSTREAM_END", { status: response.status });
+                      else if (res && res.value) recordChunk(res.value, response.status);
+                      return res;
+                    },
+                    (err) => {
+                      handleReadError(err, response.status);
+                      throw err;
+                    }
+                  );
+                };
+                return reader;
+              };
+            }
+            return piped;
+          };
+        }
+
+        if (typeof body.pipeTo === "function") {
+          const origPipeTo = body.pipeTo.bind(body);
+          body.pipeTo = function (...pArgs) {
+            consumerAttached = true;
+            clearUnreadTimer();
+            return origPipeTo(...pArgs).then(
+              (val) => {
+                finish("UPSTREAM_END", { status: response.status });
+                return val;
+              },
+              (err) => {
+                handleReadError(err, response.status);
+                throw err;
+              }
+            );
+          };
+        }
+
+        // D. 兜底 text() / arrayBuffer() / json() / blob()
+        for (const methodName of ["text", "arrayBuffer", "json", "blob"]) {
+          if (typeof response[methodName] !== "function") continue;
+          const origMethod = response[methodName].bind(response);
+          response[methodName] = function (...mArgs) {
+            consumerAttached = true;
+            clearUnreadTimer();
+            return origMethod(...mArgs).then(
+              (val) => {
+                const len =
+                  typeof val === "string"
+                    ? val.length
+                    : val && typeof val.byteLength === "number"
+                    ? val.byteLength
+                    : val && typeof val.size === "number"
+                    ? val.size
+                    : 0;
+                if (len > totalBytes) totalBytes = len;
+                finish("UPSTREAM_END", { status: response.status });
+                return val;
+              },
+              (err) => {
+                handleReadError(err, response.status);
+                throw err;
+              }
+            );
+          };
+        }
+
+        unreadTimer = setTimeout(() => {
+          if (!consumerAttached && !settled && !body.locked) {
+            finish("UPSTREAM_END", { status: response.status, unreadFallback: true });
+          }
+        }, 15000);
+      } catch (_) {
+        finish("UPSTREAM_END", { status: response.status });
       }
-    };
-  }
+
+      return response;
+    } catch (err) {
+      handleReadError(err, 0);
+      throw err;
+    }
+  };
 })();

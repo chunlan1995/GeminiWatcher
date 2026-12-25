@@ -1,8 +1,8 @@
 {
-  "schemaVersion": 1,
-  "minExtensionVersion": "2.3.0",
-  "updatedAt": "2026-12-14T03:00:00Z",
-  "notes": "GeminiWatcher v2.3.0 云端热更新选择器基线（含加载点点点/动画检测与模型切换选择器）",
+  "schemaVersion": 2,
+  "minExtensionVersion": "3.0.0",
+  "updatedAt": "2026-12-25T00:00:00Z",
+  "notes": "GeminiWatcher v3.0.0 云端选择器基线（单一真相源，与 src/presets.js 强校验一致）",
   "selectors": {
     "editor": [
       "rich-textarea div.ql-editor[contenteditable=\"true\"]",
@@ -16,6 +16,11 @@
       ".input-area",
       ".text-input-field",
       "rich-textarea"
+    ],
+    "chatContainer": [
+      "infinite-scroller.chat-history",
+      "chat-window",
+      "main"
     ],
     "modelSwitcherButton": [
       "bard-mode-switcher button",

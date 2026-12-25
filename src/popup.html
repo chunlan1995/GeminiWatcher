@@ -2,276 +2,69 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <title>GeminiWatcher v2.5.0 控制台</title>
+  <title>GeminiWatcher v3.0.0 控制台</title>
   <style>
     :root { color-scheme: dark; }
     * { box-sizing: border-box; }
-    body {
-      width: 396px;
-      min-width: 340px;
-      margin: 0;
-      padding: 0;
-      background: #0b1220;
-      color: #e2e8f0;
-      font-family: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
-      font-size: 12.5px;
-      line-height: 1.45;
-    }
-    @media (min-width: 410px) {
-      body { width: 100%; }
-    }
-    .sticky-top {
-      position: sticky;
-      top: 0;
-      z-index: 20;
-      background: rgba(11, 18, 32, 0.96);
-      backdrop-filter: blur(10px);
-      border-bottom: 1px solid #1e293b;
-    }
-    .top-bar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 10px 12px 8px;
-    }
-    .brand { display: flex; align-items: center; gap: 7px; min-width: 0; }
-    .brand img { width: 20px; height: 20px; border-radius: 5px; }
-    .brand-name { font-size: 13.5px; font-weight: 800; color: #f8fafc; }
-    .ver-tag { font-size: 10.5px; color: #64748b; font-weight: 600; }
-    .pill {
-      font-size: 10px;
-      padding: 2px 7px;
-      border-radius: 999px;
-      background: #334155;
-      color: #fff;
-      font-weight: 700;
-    }
-    .top-actions { display: flex; align-items: center; gap: 5px; }
-    .save-pill { font-size: 10px; color: #4ade80; opacity: 0; transition: opacity 0.2s; }
-    .save-pill.show { opacity: 1; }
-
-    .update-strip {
-      display: none;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 6px 12px;
-      background: linear-gradient(90deg, rgba(37, 99, 235, 0.28), rgba(14, 165, 233, 0.2));
-      border-top: 1px solid rgba(56, 189, 248, 0.35);
-      font-size: 11.5px;
-      color: #bae6fd;
-    }
-
-    .tab-bar {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 6px;
-      padding: 0 12px 8px;
-    }
-    .tab-btn {
-      padding: 6px 8px;
-      border-radius: 8px;
-      border: 1px solid transparent;
-      background: transparent;
-      color: #94a3b8;
-      font-size: 12px;
-      font-weight: 700;
-      cursor: pointer;
-    }
-    .tab-btn:hover { background: rgba(30, 41, 59, 0.7); color: #e2e8f0; }
-    .tab-btn.active {
-      background: #1e293b;
-      border-color: rgba(56, 189, 248, 0.45);
-      color: #f8fafc;
-    }
-
-    .content { padding: 11px 12px 16px; }
-    .tab-pane { display: none; flex-direction: column; gap: 10px; }
-    .tab-pane.active { display: flex; }
-
-    .card {
-      background: #131d31;
-      border: 1px solid #24324a;
-      border-radius: 10px;
-      padding: 10px 11px;
-    }
-    .card-hdr {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      margin-bottom: 7px;
-    }
-    .card-title { font-size: 12px; font-weight: 700; color: #f1f5f9; }
-    .sub-hint { font-size: 11px; color: #94a3b8; line-height: 1.45; margin: 0 0 7px; }
-
-    .chip-wrap { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
-    .chip {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      padding: 4px 9px;
-      border-radius: 999px;
-      border: 1px solid #334155;
-      background: #0b1220;
-      color: #94a3b8;
-      font-size: 11.5px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    .chip.on {
-      background: rgba(21, 128, 61, 0.3);
-      border-color: rgba(34, 197, 94, 0.7);
-      color: #dcfce7;
-    }
-    .chip-del {
-      opacity: 0.55;
-      font-size: 12px;
-      padding: 0 2px;
-    }
-    .chip-del:hover { opacity: 1; color: #fca5a5; }
-    .suggest-wrap { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; align-items: center; }
-    .suggest-chip {
-      padding: 2px 7px;
-      border-radius: 999px;
-      border: 1px dashed rgba(56, 189, 248, 0.5);
-      background: rgba(14, 165, 233, 0.12);
-      color: #7dd3fc;
-      font-size: 11px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    .suggest-chip:hover { background: rgba(14, 165, 233, 0.28); color: #fff; }
-    .session-bind-card {
-      background: linear-gradient(135deg, rgba(30, 58, 138, 0.28), rgba(15, 23, 42, 0.92));
-      border: 1px solid rgba(56, 189, 248, 0.45);
-    }
-    .session-id-pill {
-      font-size: 10px;
-      padding: 2px 7px;
-      border-radius: 999px;
-      background: rgba(14, 165, 233, 0.2);
-      border: 1px solid rgba(56, 189, 248, 0.45);
-      color: #bae6fd;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-weight: 700;
-    }
-
-    .add-row { display: flex; gap: 6px; }
-    .switch-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 7px 9px;
-      border-radius: 8px;
-      background: #0b1220;
-      border: 1px solid #1e293b;
-      margin-bottom: 6px;
-    }
-    .switch-row:last-child { margin-bottom: 0; }
-    .switch-row label { flex: 1; cursor: pointer; font-size: 12px; color: #e2e8f0; }
-
-    .field { margin-bottom: 7px; }
-    .field:last-child { margin-bottom: 0; }
-    .field label {
-      display: block;
-      font-size: 11px;
-      font-weight: 600;
-      color: #cbd5e1;
-      margin-bottom: 4px;
-    }
-    input[type="text"], input[type="number"], select, textarea {
-      width: 100%;
-      background: #0b1220;
-      color: #f8fafc;
-      border: 1px solid #334155;
-      border-radius: 7px;
-      padding: 6px 8px;
-      font-size: 12px;
-      font-family: inherit;
-    }
-    input[type="text"]:focus, input[type="number"]:focus, select:focus, textarea:focus {
-      outline: none;
-      border-color: #38bdf8;
-    }
-    textarea { resize: vertical; line-height: 1.4; }
-
-    .btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
-    button {
-      padding: 6px 10px;
-      border-radius: 7px;
-      border: 1px solid #334155;
-      background: #1e293b;
-      color: #e2e8f0;
-      font-weight: 600;
-      font-size: 11.5px;
-      cursor: pointer;
-    }
-    button:hover { background: #2c3c55; }
-    button.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
-    button.primary:hover { background: #1d4ed8; }
-    button.success { background: #15803d; border-color: #22c55e; color: #fff; }
-    button.success:hover { background: #16a34a; }
-    button.warn { background: #9a3412; border-color: #fb923c; color: #ffedd5; }
-    button.warn:hover { background: #c2410c; }
-    button.danger { background: #991b1b; border-color: #f87171; color: #fee2e2; }
-    button.danger:hover { background: #b91c1c; }
-    .mini-btn { padding: 3px 7px; font-size: 11px; border-radius: 6px; flex: 0 0 auto; }
-    .mini-btn.has-upd {
-      background: rgba(37, 99, 235, 0.35);
-      border-color: #60a5fa;
-      color: #bfdbfe;
-    }
-
-    .session-list { display: flex; flex-direction: column; gap: 5px; }
-    .session-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 6px;
-      padding: 6px 8px;
-      border-radius: 8px;
-      background: #0b1220;
-      border: 1px solid #1e293b;
-    }
-    .session-row.analyzer { border-color: rgba(56, 189, 248, 0.45); background: rgba(14, 165, 233, 0.08); }
-    .session-meta { min-width: 0; flex: 1; }
-    .session-title { font-size: 11.5px; font-weight: 600; color: #f1f5f9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .session-sub { font-size: 10.5px; color: #94a3b8; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-
-    details summary {
-      cursor: pointer;
-      font-size: 11.5px;
-      color: #93c5fd;
-      font-weight: 600;
-      user-select: none;
-    }
-    .badge-inline {
-      font-size: 10.5px;
-      padding: 2px 7px;
-      border-radius: 999px;
-      background: #1e293b;
-      color: #93c5fd;
-      font-weight: 600;
-    }
-    #toast {
-      position: fixed;
-      left: 50%;
-      bottom: 12px;
-      transform: translateX(-50%);
-      padding: 6px 12px;
-      border-radius: 999px;
-      background: rgba(15, 23, 42, 0.96);
-      border: 1px solid #38bdf8;
-      color: #f8fafc;
-      font-size: 11.5px;
-      font-weight: 600;
-      z-index: 99;
-      display: none;
-      white-space: nowrap;
-    }
+    body { width:396px; min-width:340px; margin:0; padding:0; background:#0b1220; color:#e2e8f0; font-family:system-ui,-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif; font-size:12.5px; line-height:1.45; }
+    @media (min-width:410px) { body { width:100%; } }
+    .sticky-top { position:sticky; top:0; z-index:20; background:rgba(11,18,32,.96); backdrop-filter:blur(10px); border-bottom:1px solid #1e293b; }
+    .top-bar { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:10px 12px 8px; }
+    .brand { display:flex; align-items:center; gap:7px; min-width:0; }
+    .brand img { width:20px; height:20px; border-radius:5px; }
+    .brand-name { font-size:13.5px; font-weight:800; color:#f8fafc; }
+    .ver-tag { font-size:10.5px; color:#64748b; font-weight:600; }
+    .pill { font-size:10px; padding:2px 7px; border-radius:999px; background:#334155; color:#fff; font-weight:700; }
+    .top-actions { display:flex; align-items:center; gap:5px; }
+    .save-pill { font-size:10px; color:#4ade80; opacity:0; transition:opacity .2s; }
+    .save-pill.show { opacity:1; }
+    .update-strip { display:none; align-items:center; justify-content:space-between; gap:8px; padding:6px 12px; background:linear-gradient(90deg,rgba(37,99,235,.28),rgba(14,165,233,.2)); border-top:1px solid rgba(56,189,248,.35); font-size:11.5px; color:#bae6fd; }
+    .tab-bar { display:grid; grid-template-columns:1fr 1fr; gap:6px; padding:0 12px 8px; }
+    .tab-btn { padding:6px 8px; border-radius:8px; border:1px solid transparent; background:transparent; color:#94a3b8; font-size:12px; font-weight:700; cursor:pointer; }
+    .tab-btn.active { background:#1e293b; border-color:rgba(56,189,248,.45); color:#f8fafc; }
+    .content { padding:11px 12px 16px; }
+    .tab-pane { display:none; flex-direction:column; gap:10px; }
+    .tab-pane.active { display:flex; }
+    .card { background:#131d31; border:1px solid #24324a; border-radius:10px; padding:10px 11px; }
+    .card-hdr { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:7px; }
+    .card-title { font-size:12px; font-weight:700; color:#f1f5f9; }
+    .sub-hint { font-size:11px; color:#94a3b8; line-height:1.45; margin:0 0 7px; }
+    .chip-wrap { display:flex; flex-wrap:wrap; gap:5px; margin-bottom:7px; }
+    .chip { display:inline-flex; align-items:center; gap:4px; padding:3px 8px; border-radius:999px; border:1px solid #334155; background:#0b1220; color:#94a3b8; font-size:11px; font-weight:600; cursor:pointer; }
+    .chip.on { background:rgba(21,128,61,.3); border-color:rgba(34,197,94,.7); color:#dcfce7; }
+    .chip.skill.on { background:rgba(109,40,217,.3); border-color:rgba(167,139,250,.72); color:#ede9fe; }
+    .chip-del { opacity:.55; font-size:12px; padding:0 2px; }
+    .suggest-wrap { display:flex; flex-wrap:wrap; gap:4px; margin-top:6px; align-items:center; }
+    .suggest-chip { padding:2px 7px; border-radius:999px; border:1px dashed rgba(56,189,248,.5); background:rgba(14,165,233,.12); color:#7dd3fc; font-size:10.5px; font-weight:600; cursor:pointer; }
+    .session-bind-card { background:linear-gradient(135deg,rgba(30,58,138,.28),rgba(15,23,42,.92)); border:1px solid rgba(56,189,248,.45); }
+    .session-id-pill { font-size:10px; padding:2px 7px; border-radius:999px; background:rgba(14,165,233,.2); border:1px solid rgba(56,189,248,.45); color:#bae6fd; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-weight:700; }
+    .add-row { display:flex; gap:6px; }
+    .switch-row { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:7px 9px; border-radius:8px; background:#0b1220; border:1px solid #1e293b; margin-bottom:6px; }
+    .switch-row:last-child { margin-bottom:0; }
+    .switch-row label { flex:1; cursor:pointer; font-size:11.5px; color:#e2e8f0; }
+    .field { margin-bottom:7px; }
+    .field:last-child { margin-bottom:0; }
+    .field label { display:block; font-size:11px; font-weight:600; color:#cbd5e1; margin-bottom:4px; }
+    input[type="text"], input[type="number"], select, textarea { width:100%; background:#0b1220; color:#f8fafc; border:1px solid #334155; border-radius:7px; padding:6px 8px; font-size:12px; font-family:inherit; }
+    textarea { resize:vertical; line-height:1.4; }
+    .btn-row { display:flex; gap:6px; flex-wrap:wrap; }
+    button { padding:6px 9px; border-radius:7px; border:1px solid #334155; background:#1e293b; color:#e2e8f0; font-weight:600; font-size:11.5px; cursor:pointer; }
+    button:hover { background:#2c3c55; }
+    button.primary { background:#2563eb; border-color:#3b82f6; color:#fff; }
+    button.success { background:#15803d; border-color:#22c55e; color:#fff; }
+    button.warn { background:#9a3412; border-color:#fb923c; color:#ffedd5; }
+    button.danger { background:#991b1b; border-color:#f87171; color:#fee2e2; }
+    .mini-btn { padding:3px 7px; font-size:11px; border-radius:6px; flex:0 0 auto; }
+    .mini-btn.has-upd { background:rgba(37,99,235,.35); border-color:#60a5fa; color:#bfdbfe; }
+    .session-list { display:flex; flex-direction:column; gap:5px; }
+    .session-row { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:6px 8px; border-radius:8px; background:#0b1220; border:1px solid #1e293b; }
+    .session-row.analyzer { border-color:rgba(56,189,248,.45); background:rgba(14,165,233,.08); }
+    .session-meta { min-width:0; flex:1; }
+    .session-title { font-size:11.5px; font-weight:600; color:#f1f5f9; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .session-sub { font-size:10px; color:#94a3b8; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+    details summary { cursor:pointer; font-size:11.5px; color:#93c5fd; font-weight:600; user-select:none; }
+    .badge-inline { font-size:10px; padding:2px 7px; border-radius:999px; background:#1e293b; color:#93c5fd; font-weight:600; }
+    #toast { position:fixed; left:50%; bottom:12px; transform:translateX(-50%); padding:6px 12px; border-radius:999px; background:rgba(15,23,42,.96); border:1px solid #38bdf8; color:#f8fafc; font-size:11.5px; font-weight:600; z-index:99; display:none; white-space:nowrap; }
   </style>
 </head>
 <body>
@@ -280,8 +73,8 @@
       <div class="brand">
         <img src="../icons/icon48.png" alt="GW" />
         <span class="brand-name">GeminiWatcher</span>
-        <span id="versionTag" class="ver-tag">v2.5.0</span>
-        <span id="livePhase" class="pill">待命</span>
+        <span id="versionTag" class="ver-tag">v3.0.0</span>
+        <span id="livePhase" class="pill">IDLE</span>
       </div>
       <div class="top-actions">
         <span id="savePill" class="save-pill">✓ 已保存</span>
@@ -289,220 +82,227 @@
         <button id="openSidePanelBtn" class="mini-btn">侧边栏</button>
       </div>
     </div>
-
     <div id="updateStrip" class="update-strip">
       <span id="updateStripText">✨ 发现 GitHub 新版本</span>
-      <button id="updateStripBtn" class="mini-btn primary">一键原地更新</button>
+      <button id="updateStripBtn" class="mini-btn primary">一键更新</button>
     </div>
-
     <div class="tab-bar">
-      <button type="button" class="tab-btn active" data-tab="main">🎛️ 主控（单会话）</button>
-      <button type="button" class="tab-btn" data-tab="system">⚙️ 全局设置与更新</button>
+      <button type="button" class="tab-btn active" data-tab="main">🎛️ 单会话主控</button>
+      <button type="button" class="tab-btn" data-tab="system">⚙️ 全局与 App 支持</button>
     </div>
   </div>
 
   <div class="content">
-    <!-- ==================== TAB 1: 单会话独立主控 ==================== -->
     <div id="pane-main" class="tab-pane active">
-      <!-- 0. 当前会话 ID 绑定作用域 -->
       <div class="card session-bind-card">
         <div class="card-hdr">
-          <span class="card-title">🔒 当前绑定会话（独立隔离，零污染）</span>
+          <span class="card-title">🔒 当前绑定会话（稀疏存储，零污染）</span>
           <span id="sessionIdBadge" class="session-id-pill">未连接</span>
         </div>
         <div class="field" style="margin-bottom:6px;">
           <select id="activeSessionSelect"></select>
         </div>
-        <p id="sessionBindingHint" class="sub-hint" style="margin-bottom:6px;">
-          下方 @挂载、Hydrogen 分析、自动继续与工具审批均仅绑定到当前选中的会话 ID。
-        </p>
+        <p id="sessionBindingHint" class="sub-hint" style="margin-bottom:6px;">下方配置仅保存到当前会话独立键 s:&lt;convId&gt;。</p>
         <div class="btn-row">
           <select id="copyFromSessionSelect" style="flex:1.4;min-width:0;"></select>
-          <button type="button" id="copySessionCfgBtn" class="mini-btn primary">📋 复制到此会话</button>
-          <button type="button" id="resetSessionCfgBtn" class="mini-btn">🧹 清空本会话</button>
+          <button type="button" id="copySessionCfgBtn" class="mini-btn primary">复制到此会话</button>
+          <button type="button" id="resetSessionCfgBtn" class="mini-btn">清空</button>
         </div>
       </div>
 
-      <!-- 1. 对话框上方 @挂载开关条 -->
       <div class="card">
         <div class="card-hdr">
-          <span class="card-title">🔗 本会话悬浮 @挂载开关</span>
+          <span class="card-title">🔗 本会话悬浮 @插件 / /技能 开关</span>
           <input type="checkbox" id="autoMountToolsEnabled" />
         </div>
-        <p class="sub-hint">仅对当前会话生效：点击按钮仅切换开关，发送时自动将本会话开启的 @工具 挂载到消息最前方。</p>
+        <p class="sub-hint">点击仅切换开关，发送时自动前置。输入 <code>@插件</code> 或 <code>/技能</code>（默认 @）。</p>
         <div id="mountToolsChipWrap" class="chip-wrap"></div>
         <div class="add-row">
-          <input type="text" id="newToolInput" placeholder="输入工具名，如 GitHub MCP Server" />
+          <input type="text" id="newToolInput" placeholder="如 @GitHub 或 /my-skill" />
           <button type="button" id="addToolBtn" class="primary" style="flex:0 0 auto;">+ 添加</button>
         </div>
         <div id="knownToolsSuggestWrap" class="suggest-wrap" style="display:none;"></div>
       </div>
 
-      <!-- 2. 独立 Hydrogen 会话分析回答选项 -->
       <div class="card">
         <div class="card-hdr">
-          <span class="card-title">🧠 本会话 Hydrogen 选项分析</span>
-          <input type="checkbox" id="optionAnalyzerEnabled" />
+          <span class="card-title">💡 下一步选项块（默认主会话直出）</span>
         </div>
-        <p class="sub-hint">仅本会话开启时，自动用独立后台 Hydrogen 会话分析回复并填充到输入框上方 UI，点击填入下方聊天框。</p>
-        <div class="field" style="margin-bottom:7px;">
-          <label for="analyzerModelName">分析会话使用的模型（自动切换下拉菜单）</label>
-          <input type="text" id="analyzerModelName" placeholder="Hydrogen" />
+        <div class="field">
+          <label for="optionMode">选项提取模式</label>
+          <select id="optionMode">
+            <option value="inline_skill">主会话附带 gw-options 选项块（推荐 · 0 额外标签页）</option>
+            <option value="separate_tab">独立 Hydrogen 分析页（按需拉起 · 闲置 5 分钟自动关）</option>
+            <option value="off">关闭选项提取</option>
+          </select>
         </div>
-        <div class="switch-row" style="margin-bottom:7px;">
-          <label for="optionAnalyzerAutoPopup">分析完成后同时弹出放大弹窗（默认仅内联填充在上方 UI）</label>
-          <input type="checkbox" id="optionAnalyzerAutoPopup" />
+        <div id="inlineModeOptions">
+          <div class="switch-row">
+            <label for="autoAppendOptionHint">发送时自动附带 1 行选项块提示（未上传 SKILL.md 时开箱即用）</label>
+            <input type="checkbox" id="autoAppendOptionHint" />
+          </div>
+          <div class="switch-row">
+            <label for="skillInstalledMode">我已在 Gemini App / Web 上传 SKILL.md（免追加提示行）</label>
+            <input type="checkbox" id="skillInstalledMode" />
+          </div>
+          <div class="btn-row" style="margin-top:6px;">
+            <button type="button" id="copySkillMdBtn" class="mini-btn success" style="flex:1;">📋 复制 SKILL.md</button>
+            <button type="button" id="downloadSkillMdBtn" class="mini-btn primary" style="flex:1;">📥 下载 SKILL.md</button>
+          </div>
         </div>
-        <div id="analyzerStatusLine" style="font-size:11px;color:#93c5fd;margin-bottom:7px;">独立分析会话：待命（首次分析自动在后台开启）</div>
-        <div class="btn-row">
-          <button type="button" id="analyzeNowBtn" class="primary" style="flex:1.2;">🔍 立即用 Hydrogen 分析</button>
-          <button type="button" id="resetAnalyzerBtn" style="flex:1;">🔄 重置分析会话</button>
+        <div id="separateModeOptions" style="display:none;margin-top:6px;">
+          <div class="field">
+            <label for="analyzerModelName">按需分析模型名</label>
+            <input type="text" id="analyzerModelName" placeholder="Hydrogen" />
+          </div>
+          <div id="analyzerStatusLine" style="font-size:11px;color:#93c5fd;margin-bottom:6px;">独立分析页：待命（默认 0 进程）</div>
+          <div class="btn-row">
+            <button type="button" id="analyzeNowBtn" class="primary" style="flex:1;">🔍 立即分析</button>
+            <button type="button" id="closeAnalyzerBtn" style="flex:1;">关闭分析页释放内存</button>
+          </div>
         </div>
       </div>
 
-      <!-- 3. 识别「继续」自动推进 -->
       <div class="card">
         <div class="card-hdr">
           <span class="card-title">⏩ 本会话识别「继续」自动发送</span>
           <input type="checkbox" id="autoContinueEnabled" />
         </div>
-        <p class="sub-hint">仅本会话生效：只在回复明确要求用户输入「继续」时自动发继续。</p>
         <div class="field">
-          <label for="continueText">自动发送的文字</label>
+          <label for="continueText">自动发送文字</label>
           <input type="text" id="continueText" placeholder="继续" />
         </div>
         <details style="margin-top:6px;">
-          <summary>自定义本会话「要求继续」识别关键词（可选）</summary>
+          <summary>自定义触发词（可选）</summary>
           <div style="margin-top:6px;">
             <textarea id="continueTriggerKeywords" rows="2"></textarea>
           </div>
         </details>
       </div>
 
-      <!-- 4. 工具弹窗自动审批 -->
       <div class="card">
         <div class="card-hdr">
-          <span class="card-title">⚡ 本会话工具调用自动审批</span>
+          <span class="card-title">⚡ 工具调用自动审批</span>
           <input type="checkbox" id="autoApproveTools" />
         </div>
         <div class="field">
-          <label for="autoApprovePriority">点击优先级</label>
           <select id="autoApprovePriority">
             <option value="always_first">优先「始终允许」> 允许 > 允许一次</option>
             <option value="once_first">优先「允许一次」> 允许 > 始终允许</option>
           </select>
         </div>
         <details style="margin-top:6px;">
-          <summary>🛑 本会话高危操作黑名单拦截设置</summary>
+          <summary>高危操作黑名单</summary>
           <div style="margin-top:6px;">
             <div class="switch-row">
-              <label for="autoApproveBlacklistEnabled">命中高危词时暂停点击并桌面告警</label>
+              <label for="autoApproveBlacklistEnabled">命中高危词时暂停并告警</label>
               <input type="checkbox" id="autoApproveBlacklistEnabled" />
             </div>
-            <textarea id="autoApproveBlacklist" rows="2" placeholder="delete_file, rm -rf, 删除, 覆盖..."></textarea>
+            <textarea id="autoApproveBlacklist" rows="2"></textarea>
           </div>
         </details>
       </div>
 
-      <!-- 5. 卡顿一键解卡与新会话续接 -->
       <div class="card">
         <div class="card-hdr">
-          <span class="card-title">🚑 防「...」卡死快捷救援</span>
+          <span class="card-title">🚑 防「...」卡死救援</span>
         </div>
-        <p class="sub-hint">遇到对话停留在点点点不推进或刷新仍卡死时，可立即停止重试，或一键提取上下文与本会话配置到干净新会话续接。</p>
         <div class="btn-row">
-          <button type="button" id="unstickNowBtn" class="warn" style="flex:1;">🛠️ 立即停止重试解卡</button>
+          <button type="button" id="unstickNowBtn" class="warn" style="flex:1;">🛠️ 立即解卡</button>
           <button type="button" id="rescueNewSessionBtn" class="danger" style="flex:1;">🚑 换新会话续接</button>
         </div>
       </div>
 
-      <!-- 6. 已打开的 Gemini 会话 -->
       <div class="card">
         <div class="card-hdr">
-          <span class="card-title">📡 已打开的 Gemini 标签页 (<span id="sessionCountBadge">0</span>)</span>
+          <span class="card-title">📡 打开的对话页 (<span id="sessionCountBadge">0</span>)</span>
           <button type="button" id="refreshSessionsBtn" class="mini-btn">刷新</button>
         </div>
         <div id="sessionsList" class="session-list">
-          <div class="sub-hint" style="margin:0;">未检测到打开的 Gemini 标签页</div>
+          <div class="sub-hint" style="margin:0;">未检测到 Gemini 对话页</div>
         </div>
       </div>
     </div>
 
-    <!-- ==================== TAB 2: 全局设置与更新 ==================== -->
     <div id="pane-system" class="tab-pane">
       <div class="card">
         <div class="card-hdr">
-          <span class="card-title">✨ 全局流监控防卡死与舒适体验</span>
+          <span class="card-title">✨ 全局流监控与节能体验</span>
         </div>
         <div class="switch-row">
-          <label for="autoUnstickEnabled">🛡️ 流中断/长期零字节时自动恢复（每回合至多 1 次，绝不反复重发）</label>
+          <label for="autoUnstickEnabled">流中断/长期零字节时自动恢复（每回合至多 1 次）</label>
           <input type="checkbox" id="autoUnstickEnabled" />
         </div>
         <div class="field" style="margin-bottom:7px;">
-          <label for="dotsStalledSec">流零字节且无任何进展判定卡死超时 (秒，默认 75)</label>
+          <label for="dotsStalledSec">零字节无进展超时 (秒，默认 75)</label>
           <input type="number" id="dotsStalledSec" min="20" max="300" step="5" value="75" />
         </div>
         <div class="switch-row">
-          <label for="autoReloadOnStall">🔄 无原生重试按钮时自动网络探测并安全刷新（1 次）</label>
+          <label for="autoReloadOnStall">无原生重试按钮时安全刷新（1 次）</label>
           <input type="checkbox" id="autoReloadOnStall" />
         </div>
         <div class="switch-row">
-          <label for="autoMigrateOnDeadlock">🚑 刷新仍卡死时自动新开干净会话并续接（默认弹窗由你确认）</label>
+          <label for="autoMigrateOnDeadlock">刷新仍卡死时自动新开会话续接</label>
           <input type="checkbox" id="autoMigrateOnDeadlock" />
         </div>
         <div class="switch-row">
-          <label for="userTypingGuardEnabled">⌨️ 手动输入保护（你正在打字时不自动发继续）</label>
+          <label for="userTypingGuardEnabled">手动输入保护（打字时不自动发继续）</label>
           <input type="checkbox" id="userTypingGuardEnabled" />
         </div>
         <div class="switch-row">
-          <label for="audioKeepAlive">🔇 静音 WebAudio 防后台标签页休眠</label>
+          <label for="audioKeepAlive">静音 WebAudio 保活（默认关，仅流活跃时启用）</label>
           <input type="checkbox" id="audioKeepAlive" />
         </div>
         <div class="switch-row">
-          <label for="notifyOnEvents">🔔 选项就绪 / 卡死告警 / 高危拦截时发送桌面通知</label>
+          <label for="notifyOnEvents">桌面通知提醒</label>
           <input type="checkbox" id="notifyOnEvents" />
         </div>
         <div class="switch-row">
-          <label for="soundAlertEnabled">🎵 选项就绪时播放轻柔提示音</label>
+          <label for="soundAlertEnabled">选项就绪轻提示音</label>
           <input type="checkbox" id="soundAlertEnabled" />
         </div>
       </div>
 
-      <!-- GitHub 直连自更新 -->
       <div class="card">
         <div class="card-hdr">
-          <span class="card-title">🐙 GitHub 直连自更新（免 git pull）</span>
-          <span id="sysUpdateBadge" class="badge-inline">v2.5.0</span>
+          <span class="card-title">📱 Gemini App 安装指引</span>
         </div>
-        <p id="sysUpdateSummary" class="sub-hint">支持直接从 GitHub 一键原地更新本地插件并自动重载，以及热同步 Gemini 选择器。</p>
+        <p class="sub-hint" style="margin:0;">
+          • <b>官方 Gemini App</b>（macOS/Windows/移动端）：点击主控 Tab「下载 SKILL.md」，在 Gemini <code>Settings &gt; Skills &gt; Upload</code> 上传即全端同步。<br />
+          • <b>独立桌面 App 窗口</b>：仓库 <code>desktop/</code> 提供 macOS/Windows/Linux 启动器（或浏览器菜单将 gemini.google.com 安装为应用/PWA），保留全部 MV3 功能。
+        </p>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <span class="card-title">🐙 GitHub 并发自更新</span>
+          <span id="sysUpdateBadge" class="badge-inline">v3.0.0</span>
+        </div>
+        <p id="sysUpdateSummary" class="sub-hint">并发下载 + 免 git pull 原地更新 + 云端规则热同步。</p>
         <div class="btn-row" style="margin-bottom:8px;">
-          <button type="button" id="openUpdaterBtn" class="success" style="flex:1.5;">🚀 打开 GitHub 自更新中心</button>
-          <button type="button" id="checkUpdateBtn" style="flex:1;">🔄 检查更新</button>
-          <button type="button" id="syncRulesBtn" class="primary" style="flex:1;">⚡ 热同步规则</button>
+          <button type="button" id="openUpdaterBtn" class="success" style="flex:1.4;">🚀 自更新中心</button>
+          <button type="button" id="checkUpdateBtn" style="flex:1;">检查更新</button>
+          <button type="button" id="syncRulesBtn" class="primary" style="flex:1;">同步规则</button>
         </div>
         <div class="switch-row">
-          <label for="githubAutoCheckUpdate">后台定期自动检查 GitHub 新版本</label>
+          <label for="githubAutoCheckUpdate">定期检查 GitHub 新版本</label>
           <input type="checkbox" id="githubAutoCheckUpdate" />
         </div>
         <div class="switch-row">
-          <label for="githubAutoSyncRules">后台自动热同步云端选择器配置</label>
+          <label for="githubAutoSyncRules">定期热同步云端选择器</label>
           <input type="checkbox" id="githubAutoSyncRules" />
         </div>
       </div>
 
       <div class="card">
         <div class="btn-row">
-          <button type="button" id="exportBtn" style="flex:1;">📥 导出运行日志</button>
+          <button type="button" id="exportBtn" style="flex:1;">📥 导出当前会话运行日志</button>
         </div>
-        <p class="sub-hint" style="margin:6px 0 0;">
-          快捷键：<code>Alt+Shift+G</code> 开关自动继续 · <code>Alt+Shift+H</code> 显隐右下角胶囊
-        </p>
+        <p class="sub-hint" style="margin:6px 0 0;"><code>Alt+Shift+G</code> 开关自动继续 · <code>Alt+Shift+H</code> 显隐状态胶囊</p>
       </div>
     </div>
   </div>
-
   <div id="toast"></div>
-
   <script src="presets.js"></script>
   <script src="popup.js"></script>
 </body>

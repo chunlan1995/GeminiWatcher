@@ -42,7 +42,7 @@ jobs:
             fi
           fi
           ZIP_NAME="GeminiWatcher-${TAG}.zip"
-          zip -r "${ZIP_NAME}" manifest.json README.md src config icons -x "*.DS_Store"
+          zip -r "${ZIP_NAME}" manifest.json README.md src config icons skills desktop -x "*.DS_Store"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"

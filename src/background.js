@@ -1,65 +1,81 @@
 /**
- * GeminiWatcher v2.5.0 Background Service Worker
- * 职责：
- * 1. 单会话 ID 独立绑定会话列表与草稿清理 + 工具栏实时状态徽章
- * 2. 独立后台 Hydrogen 分析会话调度 (Separate-Session Option Analyzer)
- * 3. 防丢弃保护：锁定所有 gemini.google.com 标签页 autoDiscardable = false
- * 4. GitHub 直连自更新检测 & 云端规则/选择器热同步
- * 5. 网络探测安全刷新 + 刷新后恢复快照持久化 + 死锁一键开启新会话续接 (RESCUE_TO_NEW_SESSION)
+ * GeminiWatcher v3.0.0 Event-Driven Background Service Worker
+ * - 移除 30s gw-watchdog 空转闹钟（改为 tabs.onUpdated + onInstalled/onStartup 单次锁定）
+ * - 脏检查 persistSessionCache / updateActionBadge（无状态变化 = 0 存储写、0 tabs.query）
+ * - 独立 Hydrogen 分析器按需启动 + 5 分钟闲置自动关闭释放渲染进程内存
+ * - 完整清理已关闭标签页的草稿键 (d:<tabId>) 与孤儿恢复快照 (gw_recovery_tab_<tabId>)
+ * - 惰性网络探测（仅安全刷新或用户手动触发时探测，不在每个页面加载时发 HEAD 请求）
  */
 
 importScripts("/src/presets.js");
 
 const {
+  EXTENSION_VERSION,
   DEFAULT_CONFIG,
   GITHUB_DEFAULTS,
+  parseGeminiRoute,
+  sanitizeGitHubRepo,
+  sanitizeGitHubBranch,
   makeSessionKey,
+  sessionKeyToStorageKey,
   pickSessionFields,
-  deleteSessionConfig,
-  migrateConfig,
+  serializeSparseSession,
+  migrateToV3Storage,
   compareVersions,
   mergeRemoteRules
 } = globalThis.GW_SHARED;
 
 const NOTIFICATION_ICON = chrome.runtime.getURL("icons/icon128.png");
+const ANALYZER_IDLE_ALARM = "gw-analyzer-idle";
+const ANALYZER_IDLE_MIN = 5;
 
 const tabSessions = new Map();
 const pendingReloadWaiters = new Set();
 const lastReloadAtByTab = new Map();
 
-// 独立后台分析会话状态
 let analyzerTabId = null;
 let analyzerUsageCount = 0;
 let analyzerLockPromise = Promise.resolve();
+let lastBadgeSig = "";
+let lastPersistedCacheSig = "";
+let cachedHasUpdate = null;
 
 function isGeminiUrl(url) {
   return typeof url === "string" && url.startsWith("https://gemini.google.com/");
 }
 
-function extractConvIdFromUrl(url) {
-  if (!url || typeof url !== "string") return "";
-  const m = url.match(/\/app\/([a-zA-Z0-9_-]+)/);
-  return m ? m[1] : "";
+function getRouteFromUrl(url) {
+  try {
+    return parseGeminiRoute(new URL(url).pathname);
+  } catch (_) {
+    return { kind: "other", convId: "", isChat: false };
+  }
 }
 
-async function persistSessionCache() {
+async function persistSessionCache(force = false) {
   if (!chrome.storage || !chrome.storage.session) return;
+  const sessionsObj = {};
+  for (const [k, v] of tabSessions.entries()) sessionsObj[String(k)] = v;
+  const reloadObj = {};
+  for (const [k, v] of lastReloadAtByTab.entries()) reloadObj[String(k)] = v;
+  const payload = {
+    gw_sw_sessions: sessionsObj,
+    gw_sw_reloads: reloadObj,
+    gw_analyzer_tab_id: analyzerTabId,
+    gw_analyzer_usage: analyzerUsageCount
+  };
+  const sig = JSON.stringify(payload);
+  if (!force && sig === lastPersistedCacheSig) return;
+  lastPersistedCacheSig = sig;
   try {
-    const sessionsObj = {};
-    for (const [k, v] of tabSessions.entries()) sessionsObj[String(k)] = v;
-    const reloadObj = {};
-    for (const [k, v] of lastReloadAtByTab.entries()) reloadObj[String(k)] = v;
-    await chrome.storage.session.set({
-      gw_sw_sessions: sessionsObj,
-      gw_sw_reloads: reloadObj,
-      gw_analyzer_tab_id: analyzerTabId,
-      gw_analyzer_usage: analyzerUsageCount
-    });
+    await chrome.storage.session.set(payload);
   } catch (_) {}
 }
 
+let hydratedOnce = false;
 async function hydrateSessionCache() {
-  if (!chrome.storage || !chrome.storage.session) return;
+  if (hydratedOnce || !chrome.storage || !chrome.storage.session) return;
+  hydratedOnce = true;
   try {
     const data = await chrome.storage.session.get([
       "gw_sw_sessions",
@@ -79,16 +95,10 @@ async function hydrateSessionCache() {
         if (id && !lastReloadAtByTab.has(id)) lastReloadAtByTab.set(id, v);
       }
     }
-    if (data && typeof data.gw_analyzer_tab_id === "number" && !analyzerTabId) {
-      analyzerTabId = data.gw_analyzer_tab_id;
-    }
-    if (data && typeof data.gw_analyzer_usage === "number" && !analyzerUsageCount) {
-      analyzerUsageCount = data.gw_analyzer_usage;
-    }
+    if (data && typeof data.gw_analyzer_tab_id === "number") analyzerTabId = data.gw_analyzer_tab_id;
+    if (data && typeof data.gw_analyzer_usage === "number") analyzerUsageCount = data.gw_analyzer_usage;
   } catch (_) {}
 }
-
-hydrateSessionCache();
 
 async function lockTabAntiDiscard(tabId) {
   try {
@@ -103,7 +113,9 @@ async function scanAndLockAllGeminiTabs() {
   try {
     const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
     for (const tab of tabs) {
-      if (tab.id) await lockTabAntiDiscard(tab.id);
+      if (tab.id && tab.autoDiscardable !== false) {
+        await chrome.tabs.update(tab.id, { autoDiscardable: false }).catch(() => {});
+      }
     }
   } catch (_) {}
 }
@@ -113,31 +125,23 @@ async function probeGeminiConnectivity(timeoutMs = 5000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(
-      `https://gemini.google.com/favicon.ico?_gw=${Date.now()}`,
-      { method: "HEAD", cache: "no-store", signal: controller.signal }
-    );
+    const res = await fetch(`https://gemini.google.com/favicon.ico?_gw=${Date.now()}`, {
+      method: "HEAD",
+      cache: "no-store",
+      signal: controller.signal
+    });
     clearTimeout(timer);
-    return {
-      online: res.status > 0 && res.status < 500,
-      status: res.status,
-      rttMs: Date.now() - start
-    };
+    return { online: res.status > 0 && res.status < 500, status: res.status, rttMs: Date.now() - start };
   } catch (err) {
     clearTimeout(timer);
-    return {
-      online: false,
-      status: 0,
-      rttMs: Date.now() - start,
-      error: String(err && err.message ? err.message : err)
-    };
+    return { online: false, status: 0, rttMs: Date.now() - start, error: String(err.message || err) };
   }
 }
 
 async function getConfig() {
   return new Promise((resolve) => {
-    chrome.storage.local.get(DEFAULT_CONFIG, (cfg) =>
-      resolve({ ...DEFAULT_CONFIG, ...cfg })
+    chrome.storage.local.get(Object.keys(DEFAULT_CONFIG), (cfg) =>
+      resolve({ ...DEFAULT_CONFIG, ...(cfg || {}) })
     );
   });
 }
@@ -156,7 +160,24 @@ async function pushNotification(title, message, priority = 1, forceNotify = fals
   } catch (_) {}
 }
 
-// ==================== 独立分析会话管理器 (Separate Gemini Analyzer Session) ====================
+// ==================== 按需独立分析标签页（5 分钟闲置自动关闭） ====================
+function scheduleAnalyzerIdleClose() {
+  chrome.alarms.create(ANALYZER_IDLE_ALARM, { delayInMinutes: ANALYZER_IDLE_MIN });
+}
+
+async function closeAnalyzerTabIfIdle() {
+  await hydrateSessionCache();
+  if (!analyzerTabId) return;
+  const id = analyzerTabId;
+  analyzerTabId = null;
+  analyzerUsageCount = 0;
+  tabSessions.delete(id);
+  await persistSessionCache();
+  try {
+    await chrome.tabs.remove(id);
+  } catch (_) {}
+}
+
 async function waitForAnalyzerReady(tabId, timeoutMs = 25000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -174,71 +195,54 @@ async function waitForAnalyzerReady(tabId, timeoutMs = 25000) {
 
 async function ensureAnalyzerTab(excludeTabId = null, forceReset = false) {
   await hydrateSessionCache();
-
   let tab = null;
   if (analyzerTabId && analyzerTabId !== excludeTabId) {
     try {
       const existing = await chrome.tabs.get(analyzerTabId);
-      if (existing && isGeminiUrl(existing.url)) {
-        tab = existing;
-      }
+      if (existing && isGeminiUrl(existing.url)) tab = existing;
     } catch (_) {
       analyzerTabId = null;
     }
   }
 
-  // 每使用 12 次或显式重置时，开启新对话保持分析上下文清爽快速
   if (tab && (forceReset || analyzerUsageCount >= 12)) {
     analyzerUsageCount = 0;
     await chrome.tabs.update(tab.id, { url: "https://gemini.google.com/app" });
     await persistSessionCache();
-    await new Promise((r) => setTimeout(r, 1500));
+    await new Promise((r) => setTimeout(r, 1200));
   }
 
   if (!tab) {
     analyzerUsageCount = 0;
-    const created = await chrome.tabs.create({
-      url: "https://gemini.google.com/app",
-      active: false
-    });
-    if (!created || !created.id) {
-      throw new Error("无法创建后台分析 Gemini 标签页");
-    }
+    const created = await chrome.tabs.create({ url: "https://gemini.google.com/app", active: false });
+    if (!created || !created.id) throw new Error("无法创建按需分析标签页");
     analyzerTabId = created.id;
     tab = created;
     await lockTabAntiDiscard(analyzerTabId);
     await persistSessionCache();
   }
 
+  scheduleAnalyzerIdleClose();
   const ready = await waitForAnalyzerReady(tab.id, 25000);
-  if (!ready) {
-    throw new Error("独立分析会话页面未就绪（请确认已登录 gemini.google.com）");
-  }
+  if (!ready) throw new Error("独立分析会话未就绪（请确认已登录 gemini.google.com）");
   return tab.id;
 }
 
 function runSeparateSessionAnalysis(replyText, callerTabId, preferredModel = "") {
   const job = analyzerLockPromise.then(async () => {
     try {
-      const cfg = await getConfig();
-      const modelName =
-        String(preferredModel || cfg.analyzerModelName || "Hydrogen").trim() ||
-        "Hydrogen";
+      const modelName = String(preferredModel || "Hydrogen").trim() || "Hydrogen";
       const targetId = await ensureAnalyzerTab(callerTabId, false);
       const resp = await chrome.tabs.sendMessage(targetId, {
         action: "RUN_OPTION_ANALYSIS",
         replyText,
         modelName
       });
+      scheduleAnalyzerIdleClose();
       if (resp && resp.ok && resp.result) {
         analyzerUsageCount += 1;
         await persistSessionCache();
-        return {
-          ok: true,
-          result: resp.result,
-          modelUsed: resp.modelUsed || modelName,
-          analyzerTabId: targetId
-        };
+        return { ok: true, result: resp.result, modelUsed: resp.modelUsed || modelName, analyzerTabId: targetId };
       }
       return {
         ok: false,
@@ -247,107 +251,71 @@ function runSeparateSessionAnalysis(replyText, callerTabId, preferredModel = "")
         analyzerTabId: targetId
       };
     } catch (err) {
-      return {
-        ok: false,
-        error: String(err && err.message ? err.message : err)
-      };
+      return { ok: false, error: String(err.message || err) };
     }
   });
   analyzerLockPromise = job.catch(() => {});
   return job;
 }
 
-// ==================== 工具栏图标实时状态徽章 ====================
-async function updateActionBadge() {
+// ==================== 脏检查徽章更新 ====================
+async function updateActionBadge(hintSession = null) {
   try {
-    const cfg = await getConfig();
-    const { tab: target } = await resolveTargetGeminiTab();
-    const session = target ? tabSessions.get(target.id) : null;
+    let session = hintSession;
+    if (!session) {
+      const { tab } = await resolveTargetGeminiTab();
+      session = tab ? tabSessions.get(tab.id) : null;
+    }
 
     let text = "";
     let color = "#334155";
-
-    if (
-      session &&
-      (session.blockedApprovalKeyword ||
-        session.execSubstate === "APPROVAL_BLOCKED")
-    ) {
-      text = "BLK";
-      color = "#dc2626";
+    if (session && (session.blockedApprovalKeyword || session.execSubstate === "APPROVAL_BLOCKED")) {
+      text = "BLK"; color = "#dc2626";
     } else if (session && session.phase === "DEADLOCKED") {
-      text = "ERR";
-      color = "#dc2626";
-    } else if (
-      session &&
-      (session.phase === "STUCK_DOTS" || session.phase === "RECOVERING")
-    ) {
-      text = "STK";
-      color = "#ea580c";
+      text = "ERR"; color = "#dc2626";
+    } else if (session && (session.phase === "STUCK_DOTS" || session.phase === "RECOVERING")) {
+      text = "STK"; color = "#ea580c";
     } else if (session && session.phase === "OPT_PICK") {
-      text = "OPT";
-      color = "#2563eb";
+      text = "OPT"; color = "#2563eb";
     } else if (session && session.phase === "ANALYZING") {
-      text = "...";
-      color = "#0ea5e9";
+      text = "..."; color = "#0ea5e9";
     } else if (session && session.phase === "COMPACTING") {
-      text = "CMP";
-      color = "#7c3aed";
+      text = "CMP"; color = "#7c3aed";
     } else if (session && session.phase === "STREAMING") {
-      text = "GEN";
-      color = "#d97706";
+      text = "GEN"; color = "#d97706";
     } else if (
       session &&
       (session.autoContinueEnabled ||
-        session.optionAnalyzerEnabled ||
+        session.optionMode !== "off" ||
         session.autoApproveTools ||
         (session.activeMountToolsCount || 0) > 0)
     ) {
-      text = "ON";
-      color = "#16a34a";
+      text = "ON"; color = "#16a34a";
     } else {
-      const upd = await chrome.storage.local.get("githubUpdateState");
-      if (upd && upd.githubUpdateState && upd.githubUpdateState.hasUpdate) {
-        text = "NEW";
-        color = "#2563eb";
+      if (cachedHasUpdate === null) {
+        const upd = await chrome.storage.local.get("githubUpdateState");
+        cachedHasUpdate = Boolean(upd && upd.githubUpdateState && upd.githubUpdateState.hasUpdate);
       }
+      if (cachedHasUpdate) { text = "NEW"; color = "#2563eb"; }
     }
 
+    const sig = `${text}|${color}`;
+    if (sig === lastBadgeSig) return;
+    lastBadgeSig = sig;
     await chrome.action.setBadgeText({ text });
     if (text) {
       await chrome.action.setBadgeBackgroundColor({ color });
-      if (chrome.action.setBadgeTextColor) {
-        await chrome.action.setBadgeTextColor({ color: "#ffffff" });
-      }
+      if (chrome.action.setBadgeTextColor) await chrome.action.setBadgeTextColor({ color: "#ffffff" });
     }
   } catch (_) {}
 }
 
-// ==================== GitHub 直连自更新检测 & 规则热同步 ====================
-function sanitizeGitHubRepo(rawRepo) {
-  const clean = String(rawRepo || GITHUB_DEFAULTS.repo)
-    .trim()
-    .replace(/^https?:\/\/github\.com\//i, "")
-    .replace(/\.git$/i, "")
-    .replace(/^\/+|\/+$/g, "");
-  return /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(clean)
-    ? clean
-    : GITHUB_DEFAULTS.repo;
-}
-
-function sanitizeGitHubBranch(rawBranch) {
-  const clean = String(rawBranch || GITHUB_DEFAULTS.branch).trim();
-  return /^[a-zA-Z0-9_./-]+$/.test(clean) ? clean : GITHUB_DEFAULTS.branch;
-}
-
+// ==================== GitHub 自更新检测 & 云端规则同步 ====================
 async function fetchJsonWithTimeout(url, timeoutMs = 8000, headers = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, {
-      cache: "no-store",
-      headers,
-      signal: controller.signal
-    });
+    const res = await fetch(url, { cache: "no-store", headers, signal: controller.signal });
     clearTimeout(timer);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return await res.json();
@@ -361,10 +329,11 @@ async function checkGitHubUpdate(force = false) {
   const cfg = await getConfig();
   const repo = sanitizeGitHubRepo(cfg.githubRepo);
   const branch = sanitizeGitHubBranch(cfg.githubBranch);
-  const currentVersion = chrome.runtime.getManifest().version || "2.1.0";
+  const currentVersion = chrome.runtime.getManifest().version || EXTENSION_VERSION;
 
-  const stored = await chrome.storage.local.get("githubUpdateState");
+  const stored = await chrome.storage.local.get(["githubUpdateState", "githubToken"]);
   const prevState = (stored && stored.githubUpdateState) || {};
+  const token = String((stored && stored.githubToken) || "").trim();
 
   if (
     !force &&
@@ -387,17 +356,22 @@ async function checkGitHubUpdate(force = false) {
   let source = "raw_manifest";
 
   try {
-    const rawManifestUrl = `https://raw.githubusercontent.com/${repo}/${branch}/manifest.json?_gw=${Date.now()}`;
-    const manifestJson = await fetchJsonWithTimeout(rawManifestUrl, 8000);
-    if (manifestJson && manifestJson.version) {
-      remoteVersion = String(manifestJson.version).trim();
-    }
+    const rawHeaders = token ? { Authorization: `Bearer ${token}` } : {};
+    const manifestJson = await fetchJsonWithTimeout(
+      `https://raw.githubusercontent.com/${repo}/${branch}/manifest.json?_gw=${Date.now()}`,
+      8000,
+      rawHeaders
+    );
+    if (manifestJson && manifestJson.version) remoteVersion = String(manifestJson.version).trim();
 
     try {
-      const relUrl = `https://api.github.com/repos/${repo}/releases/latest`;
-      const rel = await fetchJsonWithTimeout(relUrl, 6000, {
-        Accept: "application/vnd.github+json"
-      });
+      const apiHeaders = { Accept: "application/vnd.github+json" };
+      if (token) apiHeaders.Authorization = `Bearer ${token}`;
+      const rel = await fetchJsonWithTimeout(
+        `https://api.github.com/repos/${repo}/releases/latest`,
+        6000,
+        apiHeaders
+      );
       if (rel && rel.tag_name) {
         const tagVer = String(rel.tag_name).replace(/^v/i, "").trim();
         releaseTag = rel.tag_name;
@@ -410,21 +384,16 @@ async function checkGitHubUpdate(force = false) {
           source = "github_release";
         }
         if (Array.isArray(rel.assets)) {
-          const zipAsset = rel.assets.find(
-            (a) => a && /\.zip$/i.test(a.name || "") && a.browser_download_url
-          );
-          const crxAsset = rel.assets.find(
-            (a) => a && /\.crx$/i.test(a.name || "") && a.browser_download_url
-          );
+          const zipAsset = rel.assets.find((a) => a && /\.zip$/i.test(a.name || "") && a.browser_download_url);
+          const crxAsset = rel.assets.find((a) => a && /\.crx$/i.test(a.name || "") && a.browser_download_url);
           if (zipAsset) zipDownloadUrl = zipAsset.browser_download_url;
           if (crxAsset) crxDownloadUrl = crxAsset.browser_download_url;
         }
       }
     } catch (_) {}
 
-    const hasUpdate = Boolean(
-      remoteVersion && compareVersions(remoteVersion, currentVersion) > 0
-    );
+    const hasUpdate = Boolean(remoteVersion && compareVersions(remoteVersion, currentVersion) > 0);
+    cachedHasUpdate = hasUpdate;
 
     const nextState = {
       repo,
@@ -449,7 +418,7 @@ async function checkGitHubUpdate(force = false) {
       nextState.notifiedVersion = nextState.remoteVersion;
       await pushNotification(
         `发现 GitHub 新版本 v${nextState.remoteVersion}`,
-        `打开「GitHub 自更新中心」即可一键原地更新（免 git pull）。`,
+        "打开「GitHub 自更新中心」即可一键并发原地更新（免 git pull）。",
         1
       );
     }
@@ -458,15 +427,8 @@ async function checkGitHubUpdate(force = false) {
     await updateActionBadge();
     return { ok: true, state: nextState };
   } catch (err) {
-    const errMsg = String(err && err.message ? err.message : err);
-    const failedState = {
-      ...prevState,
-      repo,
-      branch,
-      currentVersion,
-      checkedAt: Date.now(),
-      lastError: errMsg
-    };
+    const errMsg = String(err.message || err);
+    const failedState = { ...prevState, repo, branch, currentVersion, checkedAt: Date.now(), lastError: errMsg };
     await chrome.storage.local.set({ githubUpdateState: failedState });
     return { ok: false, error: errMsg, state: failedState };
   }
@@ -476,10 +438,14 @@ async function syncRemoteRulesFromGitHub() {
   const cfg = await getConfig();
   const repo = sanitizeGitHubRepo(cfg.githubRepo);
   const branch = sanitizeGitHubBranch(cfg.githubBranch);
-
+  const stored = await chrome.storage.local.get("githubToken");
+  const token = String((stored && stored.githubToken) || "").trim();
   try {
-    const url = `https://raw.githubusercontent.com/${repo}/${branch}/config/remote-rules.json?_gw=${Date.now()}`;
-    const raw = await fetchJsonWithTimeout(url, 8000);
+    const raw = await fetchJsonWithTimeout(
+      `https://raw.githubusercontent.com/${repo}/${branch}/config/remote-rules.json?_gw=${Date.now()}`,
+      8000,
+      token ? { Authorization: `Bearer ${token}` } : {}
+    );
     const merged = mergeRemoteRules(raw);
     const cache = {
       repo,
@@ -493,7 +459,7 @@ async function syncRemoteRulesFromGitHub() {
     await chrome.storage.local.set({ remoteRulesCache: cache });
     return { ok: true, cache };
   } catch (err) {
-    return { ok: false, error: String(err && err.message ? err.message : err) };
+    return { ok: false, error: String(err.message || err) };
   }
 }
 
@@ -502,9 +468,7 @@ async function openUpdaterPage() {
   const tabs = await chrome.tabs.query({ url: updaterUrl });
   if (tabs && tabs.length && tabs[0].id) {
     await chrome.tabs.update(tabs[0].id, { active: true });
-    if (tabs[0].windowId) {
-      await chrome.windows.update(tabs[0].windowId, { focused: true });
-    }
+    if (tabs[0].windowId) await chrome.windows.update(tabs[0].windowId, { focused: true });
     return { ok: true, tabId: tabs[0].id };
   }
   const created = await chrome.tabs.create({ url: updaterUrl, active: true });
@@ -519,9 +483,7 @@ async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
 
   const cfg = await getConfig();
   const manualForce = Boolean(snapshotPayload && snapshotPayload.manualForce);
-  if (!cfg.autoReloadOnStall && !manualForce) {
-    return { ok: false, skipped: "autoReloadOnStall disabled" };
-  }
+  if (!cfg.autoReloadOnStall && !manualForce) return { ok: false, skipped: "disabled" };
 
   let tab;
   try {
@@ -535,117 +497,73 @@ async function executeSafeReload(tabId, reason, snapshotPayload = {}) {
 
   const session = tabSessions.get(tabId) || {};
   if (!manualForce) {
-    if (
-      session.phase === "DEADLOCKED" ||
-      session.phase === "OPT_PICK" ||
-      session.phase === "WAIT_APPROVAL" ||
-      session.phase === "USER_TYPING" ||
-      session.phase === "COMPACTING" ||
-      session.execSubstate === "APPROVAL_BLOCKED" ||
-      session.execSubstate === "COMPACTING"
-    ) {
+    if (["DEADLOCKED", "OPT_PICK", "WAIT_APPROVAL", "USER_TYPING", "COMPACTING"].includes(session.phase)) {
       return { ok: false, skipped: `protected phase ${session.phase}` };
     }
-    const cooldownMs = Math.max(10, Number(cfg.reloadCooldownSec) || 25) * 1000;
+    const cooldownMs = Math.max(10, Number(cfg.reloadCooldownSec) || 30) * 1000;
     const lastReloadAt = lastReloadAtByTab.get(tabId) || 0;
-    if (lastReloadAt && Date.now() - lastReloadAt < cooldownMs) {
-      return { ok: false, skipped: "reload cooldown" };
-    }
+    if (lastReloadAt && Date.now() - lastReloadAt < cooldownMs) return { ok: false, skipped: "cooldown" };
   }
 
-  const nextReloadCount =
-    (Number(snapshotPayload.reloadCount ?? session.reloadCount) || 0) + 1;
-  if (!manualForce && nextReloadCount > Number(cfg.maxReloads || 4)) {
+  const nextReloadCount = (Number(snapshotPayload.reloadCount ?? session.reloadCount) || 0) + 1;
+  if (!manualForce && nextReloadCount > Number(cfg.maxReloads || 3)) {
     return { ok: false, skipped: "maxReloads exceeded" };
   }
 
-  const convId =
-    String(snapshotPayload.convId || extractConvIdFromUrl(tab.url) || "").trim();
-  const persistRecoverySnapshot = async () => {
-    const recoveryRecord = {
+  const convId = String(snapshotPayload.convId || getRouteFromUrl(tab.url).convId || "").trim();
+  const persistRecovery = async () => {
+    const record = {
       tabId,
       convId,
       url: tab.url || "",
       reason: String(reason || "检测到会话卡顿"),
       timestamp: Date.now(),
       reloadCount: nextReloadCount,
-      deadlockStrikes: Number(snapshotPayload.deadlockStrikes) || 0,
       preReloadProgressFp: String(snapshotPayload.preReloadProgressFp || ""),
       lastUserPrompt: String(snapshotPayload.lastUserPrompt || "").slice(0, 2000),
-      preReloadUserCount: Number(snapshotPayload.preReloadUserCount) || 0,
-      preReloadModelCount: Number(snapshotPayload.preReloadModelCount) || 0
+      preReloadUserCount: Number(snapshotPayload.preReloadUserCount) || 0
     };
-    const payload = { [`gw_recovery_tab_${tabId}`]: recoveryRecord };
-    if (convId) payload[`gw_recovery_conv_${convId}`] = recoveryRecord;
-    try {
-      await chrome.storage.local.set(payload);
-    } catch (_) {}
+    const payload = { [`gw_recovery_tab_${tabId}`]: record };
+    if (convId) payload[`gw_recovery_conv_${convId}`] = record;
+    try { await chrome.storage.local.set(payload); } catch (_) {}
   };
 
   const probe = await probeGeminiConnectivity();
   if (!probe.online) {
     pendingReloadWaiters.add(tabId);
-    const waitLoop = async () => {
+    (async () => {
       for (let i = 0; i < 40; i++) {
         await new Promise((r) => setTimeout(r, 5000));
-        const retryProbe = await probeGeminiConnectivity();
-        if (retryProbe.online) {
+        if ((await probeGeminiConnectivity()).online) {
           pendingReloadWaiters.delete(tabId);
           lastReloadAtByTab.set(tabId, Date.now());
-          persistSessionCache();
-          await persistRecoverySnapshot();
+          await persistSessionCache();
+          await persistRecovery();
           await chrome.tabs.reload(tabId, { bypassCache: false });
-          await lockTabAntiDiscard(tabId);
           return;
         }
       }
       pendingReloadWaiters.delete(tabId);
-    };
-    waitLoop();
+    })();
     return { ok: true, deferredForNetwork: true };
   }
 
   lastReloadAtByTab.set(tabId, Date.now());
-  persistSessionCache();
-  await persistRecoverySnapshot();
+  await persistSessionCache();
+  await persistRecovery();
   await chrome.tabs.reload(tabId, { bypassCache: false });
-  await lockTabAntiDiscard(tabId);
   await pushNotification("已执行防卡死安全刷新", `${reason}（第 ${nextReloadCount} 次）`);
   return { ok: true, reloadCount: nextReloadCount };
 }
 
 async function resolveTargetGeminiTab(preferredTabId = null) {
   await hydrateSessionCache();
-  const cfg = await getConfig();
   const allTabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
-  const chatTabs = allTabs.filter((t) => t.id !== analyzerTabId);
-  if (!chatTabs.length) {
-    return { tab: null, cfg, allTabsCount: allTabs.length, tabs: allTabs };
-  }
-
-  let target = null;
-  if (preferredTabId) {
-    target = chatTabs.find((t) => t.id === preferredTabId) || null;
-  }
-  if (!target) {
-    target = chatTabs.find((t) => t.active) || chatTabs[0];
-  }
-  return { tab: target, cfg, allTabsCount: allTabs.length, tabs: allTabs };
-}
-
-async function fetchTabTelemetryFresh(tabId) {
-  const cached = tabSessions.get(tabId);
-  if (cached && Date.now() - (cached.lastPingAt || 0) < 10000) return cached;
-  try {
-    const resp = await chrome.tabs.sendMessage(tabId, { action: "GET_TELEMETRY" });
-    if (resp && resp.ok && resp.telemetry) {
-      const merged = { ...cached, ...resp.telemetry, tabId, lastPingAt: Date.now() };
-      tabSessions.set(tabId, merged);
-      persistSessionCache();
-      return merged;
-    }
-  } catch (_) {}
-  return cached || null;
+  const chatTabs = allTabs.filter((t) => t.id !== analyzerTabId && getRouteFromUrl(t.url).isChat);
+  if (!chatTabs.length) return { tab: null, allTabsCount: allTabs.length, tabs: allTabs };
+  let target = preferredTabId ? chatTabs.find((t) => t.id === preferredTabId) : null;
+  if (!target) target = chatTabs.find((t) => t.active) || chatTabs[0];
+  return { tab: target, allTabsCount: allTabs.length, tabs: allTabs };
 }
 
 // ==================== 长连接 & 消息路由 ====================
@@ -655,35 +573,13 @@ chrome.runtime.onConnect.addListener((port) => {
   if (!tabId) return;
 
   lockTabAntiDiscard(tabId);
-  const existing = tabSessions.get(tabId) || {};
-  tabSessions.set(tabId, {
-    ...existing,
-    tabId,
-    portConnected: true,
-    lastPingAt: Date.now()
-  });
-  persistSessionCache();
-
   port.onMessage.addListener((msg) => {
     if (!msg || msg.type !== "HEARTBEAT") return;
     const prev = tabSessions.get(tabId) || {};
-    tabSessions.set(tabId, {
-      ...prev,
-      ...msg.telemetry,
-      tabId,
-      portConnected: true,
-      lastPingAt: Date.now()
-    });
+    const next = { ...prev, ...msg.telemetry, tabId, portConnected: true, lastPingAt: Date.now() };
+    tabSessions.set(tabId, next);
     persistSessionCache();
-    updateActionBadge();
-    try {
-      port.postMessage({
-        type: "HEARTBEAT_ACK",
-        tabId,
-        isAnalyzerTab: tabId === analyzerTabId,
-        serverTs: Date.now()
-      });
-    } catch (_) {}
+    updateActionBadge(next.active ? next : null);
   });
 
   port.onDisconnect.addListener(() => {
@@ -701,26 +597,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: false });
       return;
     }
-
     await hydrateSessionCache();
     const senderTabId = sender && sender.tab ? sender.tab.id : msg.tabId;
 
     switch (msg.type) {
       case "GET_TAB_IDENTITY": {
         if (senderTabId) await lockTabAntiDiscard(senderTabId);
-        const probe = await probeGeminiConnectivity(3500);
         sendResponse({
           ok: true,
           tabId: senderTabId || null,
-          isAnalyzerTab: Boolean(senderTabId && senderTabId === analyzerTabId),
-          probe
+          isAnalyzerTab: Boolean(senderTabId && senderTabId === analyzerTabId)
         });
         break;
       }
 
       case "CHECK_CONNECTIVITY": {
-        const probe = await probeGeminiConnectivity(4000);
-        sendResponse({ ok: true, probe });
+        sendResponse({ ok: true, probe: await probeGeminiConnectivity(4000) });
         break;
       }
 
@@ -730,8 +622,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: false, error: "empty replyText" });
           return;
         }
-        const res = await runSeparateSessionAnalysis(replyText, senderTabId || null);
-        sendResponse(res);
+        sendResponse(await runSeparateSessionAnalysis(replyText, senderTabId || null, msg.modelName));
         break;
       }
 
@@ -745,22 +636,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             analyzerTabId = null;
           }
         }
-        sendResponse({
-          ok: true,
-          analyzerTabId: alive ? analyzerTabId : null,
-          alive,
-          usageCount: analyzerUsageCount
-        });
+        sendResponse({ ok: true, analyzerTabId: alive ? analyzerTabId : null, alive, usageCount: analyzerUsageCount });
         break;
       }
 
       case "RESET_ANALYZER_TAB": {
         try {
-          const id = await ensureAnalyzerTab(null, true);
-          sendResponse({ ok: true, analyzerTabId: id });
+          sendResponse({ ok: true, analyzerTabId: await ensureAnalyzerTab(null, true) });
         } catch (err) {
           sendResponse({ ok: false, error: String(err.message || err) });
         }
+        break;
+      }
+
+      case "CLOSE_ANALYZER_TAB": {
+        await closeAnalyzerTabIfIdle();
+        sendResponse({ ok: true });
         break;
       }
 
@@ -771,9 +662,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         try {
           const tab = await chrome.tabs.update(msg.tabId, { active: true });
-          if (tab && tab.windowId) {
-            await chrome.windows.update(tab.windowId, { focused: true });
-          }
+          if (tab && tab.windowId) await chrome.windows.update(tab.windowId, { focused: true });
           sendResponse({ ok: true });
         } catch (err) {
           sendResponse({ ok: false, error: String(err) });
@@ -786,22 +675,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const sessions = [];
         for (const tab of tabs) {
           if (!tab.id) continue;
-          const telemetry = await fetchTabTelemetryFresh(tab.id);
-          const convId =
-            extractConvIdFromUrl(tab.url) || (telemetry && telemetry.convId) || "";
-          const sessionKey = makeSessionKey(convId, tab.id);
+          const route = getRouteFromUrl(tab.url);
+          if (!route.isChat && tab.id !== analyzerTabId) continue;
+          const telemetry = tabSessions.get(tab.id) || null;
+          const convId = route.convId || (telemetry && telemetry.convId) || "";
           sessions.push({
             tabId: tab.id,
             windowId: tab.windowId,
             active: Boolean(tab.active),
             isAnalyzer: tab.id === analyzerTabId,
-            title:
-              (tab.title || "Gemini")
-                .replace(/\s*[-–—|]\s*Google Gemini.*$/i, "")
-                .trim() || "Gemini 会话",
+            routeKind: route.kind,
+            title: (tab.title || "Gemini").replace(/\s*[-–—|]\s*Google Gemini.*$/i, "").trim() || "Gemini 会话",
             url: tab.url || "",
             convId,
-            sessionKey,
+            sessionKey: makeSessionKey(convId, tab.id),
             telemetry
           });
         }
@@ -810,29 +697,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       case "GET_ACTIVE_TELEMETRY": {
-        const { tab: displayTab, allTabsCount } = await resolveTargetGeminiTab(
-          msg.tabId || null
-        );
-        const telemetry =
-          displayTab && displayTab.id
-            ? await fetchTabTelemetryFresh(displayTab.id)
-            : null;
-        const convId = displayTab
-          ? extractConvIdFromUrl(displayTab.url) || (telemetry && telemetry.convId) || ""
-          : "";
-        const sessionKey = displayTab ? makeSessionKey(convId, displayTab.id) : "";
+        const { tab, allTabsCount } = await resolveTargetGeminiTab(msg.tabId || null);
+        const telemetry = tab && tab.id ? tabSessions.get(tab.id) || null : null;
+        const route = tab ? getRouteFromUrl(tab.url) : { convId: "" };
+        const convId = route.convId || (telemetry && telemetry.convId) || "";
         sendResponse({
           ok: true,
-          tabId: displayTab ? displayTab.id : null,
-          windowId: displayTab ? displayTab.windowId : null,
-          url: displayTab ? displayTab.url : "",
-          title: displayTab
-            ? (displayTab.title || "Gemini")
-                .replace(/\s*[-–—|]\s*Google Gemini.*$/i, "")
-                .trim() || "Gemini 会话"
-            : "",
+          tabId: tab ? tab.id : null,
+          windowId: tab ? tab.windowId : null,
+          url: tab ? tab.url : "",
+          title: tab ? (tab.title || "Gemini").replace(/\s*[-–—|]\s*Google Gemini.*$/i, "").trim() || "Gemini 会话" : "",
           convId,
-          sessionKey,
+          sessionKey: tab ? makeSessionKey(convId, tab.id) : "",
           totalGeminiTabs: allTabsCount,
           analyzerTabId,
           telemetry
@@ -841,14 +717,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       case "DISPATCH_TO_GEMINI_TAB": {
-        const { tab: target } = await resolveTargetGeminiTab(msg.tabId || null);
-        if (!target || !target.id) {
+        const { tab } = await resolveTargetGeminiTab(msg.tabId || null);
+        if (!tab || !tab.id) {
           sendResponse({ ok: false, error: "未找到打开的 Gemini 对话标签页" });
           return;
         }
         try {
-          const resp = await chrome.tabs.sendMessage(target.id, msg.payload);
-          sendResponse({ ok: true, tabId: target.id, resp });
+          const resp = await chrome.tabs.sendMessage(tab.id, msg.payload);
+          sendResponse({ ok: true, tabId: tab.id, resp });
         } catch (err) {
           sendResponse({ ok: false, error: String(err) });
         }
@@ -860,12 +736,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: false, error: "missing tabId" });
           return;
         }
-        const res = await executeSafeReload(
-          senderTabId,
-          msg.reason || "检测到会话失活",
-          msg.snapshot || {}
-        );
-        sendResponse(res);
+        sendResponse(await executeSafeReload(senderTabId, msg.reason || "检测到会话失活", msg.snapshot || {}));
         break;
       }
 
@@ -873,56 +744,44 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         try {
           const rescuePrompt = String(msg.rescuePrompt || "").trim();
           const autoSend = msg.autoSend !== false;
-          const sourceSessionConfig = msg.sourceSessionConfig
-            ? pickSessionFields(msg.sourceSessionConfig)
-            : null;
-          const created = await chrome.tabs.create({
-            url: "https://gemini.google.com/app",
-            active: true
-          });
+          const sourceSessionConfig = msg.sourceSessionConfig ? pickSessionFields(msg.sourceSessionConfig) : null;
+          const created = await chrome.tabs.create({ url: "https://gemini.google.com/app", active: true });
           if (!created || !created.id) {
             sendResponse({ ok: false, error: "无法创建新 Gemini 会话标签页" });
             return;
           }
           await lockTabAntiDiscard(created.id);
-          await chrome.storage.local.set({
+          const toStore = {
             gw_pending_rescue: {
               targetTabId: created.id,
               rescuePrompt,
               autoSend,
               sourceUrl: String(msg.sourceUrl || ""),
-              sourceSessionConfig,
+              sourceSessionConfig: sourceSessionConfig ? serializeSparseSession(sourceSessionConfig) : null,
               createdAt: Date.now()
             }
-          });
+          };
+          await chrome.storage.local.set(toStore);
           await pushNotification(
             "已开启干净新会话续接",
-            autoSend
-              ? "原卡死会话的最近上下文与本会话绑定配置已自动带入新会话并发送。"
-              : "原卡死会话的最近上下文已填入新会话输入框。"
+            autoSend ? "原会话上下文与配置已带入新会话并发送。" : "原会话上下文已填入新会话输入框。"
           );
           sendResponse({ ok: true, tabId: created.id });
         } catch (err) {
-          sendResponse({ ok: false, error: String(err && err.message ? err.message : err) });
+          sendResponse({ ok: false, error: String(err.message || err) });
         }
         break;
       }
 
       case "NOTIFY_EVENT": {
-        await pushNotification(
-          msg.title || "状态提醒",
-          msg.message || "",
-          msg.priority ?? 1,
-          Boolean(msg.forceNotify)
-        );
+        await pushNotification(msg.title || "状态提醒", msg.message || "", msg.priority ?? 1, Boolean(msg.forceNotify));
         sendResponse({ ok: true });
         break;
       }
 
       case "OPEN_SIDEPANEL": {
         try {
-          const winId =
-            (sender && sender.tab && sender.tab.windowId) || msg.windowId;
+          const winId = (sender && sender.tab && sender.tab.windowId) || msg.windowId;
           if (chrome.sidePanel && chrome.sidePanel.open && winId) {
             await chrome.sidePanel.open({ windowId: winId });
             sendResponse({ ok: true });
@@ -935,20 +794,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         break;
       }
 
-      case "OPEN_UPDATER_PAGE": {
+      case "OPEN_UPDATER_PAGE":
         sendResponse(await openUpdaterPage());
         break;
-      }
 
-      case "CHECK_GITHUB_UPDATE": {
+      case "CHECK_GITHUB_UPDATE":
         sendResponse(await checkGitHubUpdate(Boolean(msg.force)));
         break;
-      }
 
-      case "SYNC_REMOTE_RULES": {
+      case "SYNC_REMOTE_RULES":
         sendResponse(await syncRemoteRulesFromGitHub());
         break;
-      }
 
       default:
         sendResponse({ ok: false, error: "unknown message type" });
@@ -961,20 +817,17 @@ if (chrome.commands && chrome.commands.onCommand) {
   chrome.commands.onCommand.addListener(async (command) => {
     const { tab } = await resolveTargetGeminiTab();
     if (!tab || !tab.id) return;
-    if (command === "toggle-watcher") {
-      try {
-        await chrome.tabs.sendMessage(tab.id, { action: "TOGGLE_AUTO_CONTINUE" });
-      } catch (_) {}
-    } else if (command === "toggle-hud") {
-      try {
-        await chrome.tabs.sendMessage(tab.id, { action: "TOGGLE_HUD" });
-      } catch (_) {}
-    }
+    const action = command === "toggle-watcher" ? "TOGGLE_AUTO_CONTINUE" : command === "toggle-hud" ? "TOGGLE_HUD" : "";
+    if (action) chrome.tabs.sendMessage(tab.id, { action }).catch(() => {});
   });
 }
 
-chrome.tabs.onUpdated.addListener((tabId, _changeInfo, tab) => {
-  if (tab && isGeminiUrl(tab.url)) lockTabAntiDiscard(tabId);
+chrome.tabs.onActivated.addListener(() => {
+  updateActionBadge();
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.url && tab && isGeminiUrl(tab.url)) lockTabAntiDiscard(tabId);
 });
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
@@ -985,21 +838,19 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
     analyzerTabId = null;
     analyzerUsageCount = 0;
   }
-  // 清理已关闭标签页的临时草稿配置，保留所有已绑定会话 ID (conv:*) 的持久配置
-  try {
-    const stored = await chrome.storage.local.get("sessionConfigs");
-    const draftKey = makeSessionKey("", tabId);
-    if (stored && stored.sessionConfigs && draftKey in stored.sessionConfigs) {
-      const cleaned = deleteSessionConfig(stored.sessionConfigs, draftKey);
-      await chrome.storage.local.set({ sessionConfigs: cleaned });
-    }
-  } catch (_) {}
+  // 同时清理临时草稿配置 d:<tabId> 与孤儿恢复快照 gw_recovery_tab_<tabId>
+  const draftStorageKey = sessionKeyToStorageKey(makeSessionKey("", tabId));
+  const removeKeys = [`gw_recovery_tab_${tabId}`];
+  if (draftStorageKey) removeKeys.push(draftStorageKey);
+  try { await chrome.storage.local.remove(removeKeys); } catch (_) {}
   await persistSessionCache();
   await updateActionBadge();
 });
 
 chrome.storage.onChanged.addListener((changes) => {
-  if (changes.sessionConfigs || changes.githubUpdateState) {
+  if (changes.githubUpdateState) {
+    const st = changes.githubUpdateState.newValue;
+    cachedHasUpdate = Boolean(st && st.hasUpdate);
     updateActionBadge();
   }
 });
@@ -1010,35 +861,33 @@ async function runScheduledGitHubSync() {
   if (cfg.githubAutoSyncRules !== false) await syncRemoteRulesFromGitHub();
 }
 
+function setupAlarms() {
+  // 彻底移除 30s gw-watchdog 空转闹钟！仅保留 6h GitHub 同步
+  chrome.alarms.clear("gw-watchdog").catch(() => {});
+  chrome.alarms.create("gw-github-sync", { delayInMinutes: 1, periodInMinutes: 360 });
+}
+
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.storage.local.get(null, (existing) => {
-    const { config: merged } = migrateConfig(existing);
-    chrome.storage.local.set(merged);
+  chrome.storage.local.get(null, async (existing) => {
+    const { setPatch, removeKeys } = migrateToV3Storage(existing || {});
+    if (Object.keys(setPatch).length) await chrome.storage.local.set(setPatch);
+    if (removeKeys.length) await chrome.storage.local.remove(removeKeys);
   });
-  chrome.alarms.create("gw-watchdog", { periodInMinutes: 0.5 });
-  chrome.alarms.create("gw-github-sync", {
-    delayInMinutes: 0.25,
-    periodInMinutes: 360
-  });
+  setupAlarms();
   scanAndLockAllGeminiTabs();
   updateActionBadge();
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  chrome.alarms.create("gw-watchdog", { periodInMinutes: 0.5 });
-  chrome.alarms.create("gw-github-sync", {
-    delayInMinutes: 0.25,
-    periodInMinutes: 360
-  });
+  setupAlarms();
   scanAndLockAllGeminiTabs();
   updateActionBadge();
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === "gw-watchdog") {
-    scanAndLockAllGeminiTabs();
-    updateActionBadge();
-  } else if (alarm.name === "gw-github-sync") {
+  if (alarm.name === "gw-github-sync") {
     runScheduledGitHubSync();
+  } else if (alarm.name === ANALYZER_IDLE_ALARM) {
+    closeAnalyzerTabIfIdle();
   }
 });

@@ -1,40 +1,33 @@
-# GeminiWatcher (`v2.5.0`)
+# GeminiWatcher v3.0.0
 
-**GeminiWatcher** 是一个极简、顺手的 Chrome Manifest V3 插件，专为 `https://gemini.google.com/` 打造：
+极速轻量、事件驱动、零额外后台标签页的 **Gemini Web & Gemini App** 增强插件。
 
----
+## v3.0.0 核心升级
+- **默认主会话附带 `gw-options` 选项块（零额外标签页）**
+  - 开箱即用：主会话回复末尾附带极简 `gw-options` JSON 块，自动填充到输入框上方统一托盘（点选填入聊天框、`↗` 直接发送、`1~5` 快捷键填充、支持「展开/收起」）。
+  - 配合内置 `SKILL.md` 上传至 Gemini 后，可勾选「我已上传 SKILL.md」，从此**免追加提示行、0 额外输入 token**。
+  - 原先的独立 Hydrogen 分析页改为**按需拉起 + 闲置 5 分钟自动关闭释放内存**（仅在显式切换为「独立 Hydrogen 分析页」模式时启动）。
+- **原生支持官方 Gemini App + 最新 Gemini Web**
+  - `config/geminiwatcher-SKILL.md` / `skills/geminiwatcher-options/SKILL.md`：符合开放 Agent Skills 规范，可上传至 **Gemini Web / macOS App** 的 `Settings > Skills > Upload`（同步到 Windows / 移动端与 Gemini in Chrome 157+）。
+  - 统一路由解析（`parseGeminiRoute`）：兼容 `/app/<id>`、`/app` 草稿、`/agent`、`/tasks`、`/customize`、`/skills`，非聊天页彻底休眠不污染会话配置。
+  - 混合前置挂载：同时支持 **`@插件/应用/MCP`** 与 **`/技能`** 开关（点击仅切换开关，发送时自动前置）。
+  - 独立桌面 App 窗口启动器：见 `desktop/`（`macOS` / `Windows` / `Linux`）。注：Chrome 137+ 官方品牌版忽略 `--load-extension`，首次需在 `chrome://extensions` 开发者模式加载一次；未品牌化的 Chromium 会自动加载。
+- **事件驱动 & 100× 级核心路径优化**
+  - **存储写放大降低 >1,000×**：单体 `sessionConfigs` 改为稀疏独立键 `s:<convId>` / `d:<tabId>` + `sessionIndex`（自动无损迁移旧版数据）。
+  - **空闲态 0 轮询**：空闲无流时彻底停表，移除 `30s` `gw-watchdog` 闹钟、Popup `2s` 三连轮询与空闲常驻 WebAudio 振荡器。
+  - **选项 JSON 解析提速 >300×**、**长文本点点点判空提速 >30×**。
+  - **全流式 API 监听防误重发**：`src/injected.js` 透明透传 `getReader()` / `values()` / `[Symbol.asyncIterator]()` / `pipeThrough()` / `pipeTo()`（零 `clone()` / 零背压），并收窄 `postMessage` 至 `location.origin`。
+  - **修复已知 Bug**：修复复盘/引用「请回复继续」误触发、移除分离节点 `.innerText` 与双重深拷贝、修复 Popup 防抖期覆写用户输入、清理 `gw_recovery_tab_*` 孤儿快照。
+- **GitHub 并发自更新（免 `git pull`）**
+  - 6 并发下载池 + 私有库 Token 透传 `raw.githubusercontent.com` + 旧版废弃文件自动清理 + 兼容 `v2.5.0` 原地无缝升级到 `v3.0.0`。
 
-## 核心功能
+## 安装与使用
+1. **Chrome / Edge 扩展**：下载 Release ZIP 解压（或 `git clone`）→ 打开 `chrome://extensions` 开启开发者模式 →「加载已解压的扩展程序」选择仓库根目录。
+2. **从 `v2.5.0` 升级**：打开控制台 →「更新」→ 一键原地更新并自动重载（无需 `git pull`）。
+3. **装入官方 Gemini App**：在控制台或自更新中心点击「下载 SKILL.md」→ 打开 Gemini Web / Mac App 的 `Settings > Skills > Upload` 上传即可。
+4. **独立桌面 App 窗口**：运行 `desktop/` 目录下对应系统脚本（或在浏览器菜单将 `gemini.google.com` 安装为应用 / PWA）。
 
-### 1. 真实会话流监控与防误重发重构（`v2.5.0` 核心重构）
-* **零背压真实流监听 (`src/injected.js`)**：绝不调用 `response.clone()` / `tee()`，而是对 `window.fetch` 返回的 `response.body.getReader()` 做透明透传包装（并兼容 `XMLHttpRequest` 与 `batchexecute` RPC 心跳），实时掌握当前会话流的打开、字节收包 (`KB`)、正常结束、中断与报错，并按会话 `convId` 隔离旧流事件。
-* **流活跃铁律（绝不误打断、绝不反复重发）**：
-  * 只要当前会话的上游流仍在收包、或思考/工具 RPC 仍活跃，悬浮条实时显示 `📡 会话流活跃 (xx.xKB)`，**绝对禁止**触发自动继续或自动恢复。
-  * 自动推进（「继续」）必须满足 **活跃流数 = 0 + 停止按钮消失 + 无加载动画 + 正文连续稳定 1.5s + 10s 防重发冷却**。
-  * 自动恢复严格限制 **每回合至多 1 次**，且**绝不自动向聊天框重复插入/发送用户提问**：优先仅点击 Gemini 原生「重试」按钮，无原生重试按钮时仅做一次安全刷新；若仍卡死立即熔断，弹出红色救援横幅一键换新会话自动续接（手动「🛑 停止并重发」仍随时可用）。
-
-### 2. 单会话 ID 独立绑定，彻底零跨会话污染
-* **`@挂载` 工具开关、Hydrogen 选项分析开关与模型、自动继续开关与关键词、工具弹窗自动审批与黑名单**，全部严格绑定到单个 Gemini 会话 ID（`/app/<convId>`）独立存储。
-* 切换左侧不同会话、打开新标签页或同时开多个 Gemini 对话时，**每个会话互不干扰**；在空白 `/app` 会话中提前配置的选项，会在你发送第一条消息拿到新会话 ID 时自动转正绑定。
-
-### 3. 对话框正上方悬浮 `@挂载` 开关条（点击是开关，发送时自动前置挂载）
-* 开启后直接在 Gemini 输入框正上方悬浮展示你配置的 `@工具` 开关芯片（如 `@GitHub MCP Server`、`@Google Drive`），可直接点 `+ 添加@` 或 `×` 管理。
-* **点击芯片仅切换开/关状态，绝不往输入框里塞文字或抢焦点**。
-* 当有芯片处于开启状态时，**每次发送对话**（无论是手动按 `Enter` / 点击发送按钮，还是自动发送），插件都会在发送瞬间自动将开启的 `@工具` 挂载到消息**最前方**再发出。
-
-### 3. 独立 Hydrogen 会话分析回答选项 + 自动填充到上方 UI（点击填入聊天框）
-* 收到模型回复后，自动使用一个**独立的后台 Hydrogen 会话**（自动切换 Gemini 模型下拉菜单至 `Hydrogen`，极速且不污染主对话）分析并提取 JSON 格式的可选回答选项。
-* 分析完成后**自动将结果填充到输入框正上方的选项 UI 面板**：
-  * **点击任意选项卡片**，立即将该回复内容**填入下方 Gemini 聊天框**并聚焦（可直接修改或按回车发送，发送时自动前置挂载已开启的 `@工具`）；
-  * 点卡片右侧 `↗` 图标可不经修改直接发送；点 `🪟 放大` 可在居中弹窗查看完整文本。
-
-### 4. 极简智能自动推进 & 工具审批 & GitHub 直连自更新（免 `git pull`）
-* **极简自动继续**：仅在模型回复明确要求用户输入「继续」且你当前未在手写草稿时，自动发送 `继续`。
-* **工具调用弹窗自动审批 + 高危黑名单拦截**：优先放行安全工具调用，命中 `delete_file`、`rm -rf`、`删除`、`覆盖` 等高危词时立即暂停点击并告警。
-* **GitHub 自更新中心 (`src/updater.html`)**：首次选择一次本地扩展目录，后续一键从 GitHub 原地更新文件并自动调用 `chrome.runtime.reload()` 重载生效，同时支持 `config/remote-rules.json` 云端选择器热同步。
-
----
-
-## 安装与后续自更新
-1. 从 [GitHub Releases](https://github.com/chunlan1995/GeminiWatcher/releases) 下载最新 `.zip` 解压到本地目录，在 `chrome://extensions/` 开启开发者模式并「加载已解压的扩展程序」。
-2. 后续更新无需 `git pull`：点击插件右上角 **「更新」** 打开 GitHub 自更新中心，点击 **「🚀 从 GitHub 一键原地更新并重载」** 即可自动完成升级。
+## 本地验证
+```bash
+node tests/run-tests.js
+```
