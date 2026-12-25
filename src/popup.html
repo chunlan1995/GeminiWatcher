@@ -2,69 +2,153 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <title>GeminiWatcher v3.0.0 控制台</title>
+  <title>GeminiWatcher v3.0.2 控制台</title>
   <style>
     :root { color-scheme: dark; }
     * { box-sizing: border-box; }
-    body { width:396px; min-width:340px; margin:0; padding:0; background:#0b1220; color:#e2e8f0; font-family:system-ui,-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif; font-size:12.5px; line-height:1.45; }
-    @media (min-width:410px) { body { width:100%; } }
-    .sticky-top { position:sticky; top:0; z-index:20; background:rgba(11,18,32,.96); backdrop-filter:blur(10px); border-bottom:1px solid #1e293b; }
-    .top-bar { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:10px 12px 8px; }
+    body { width:404px; min-width:340px; margin:0; padding:0; background:#090f1d; color:#e2e8f0; font-family:system-ui,-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif; font-size:12.5px; line-height:1.45; }
+    @media (min-width:418px) { body { width:100%; } }
+    .sticky-top { position:sticky; top:0; z-index:20; background:rgba(9,15,29,.97); backdrop-filter:blur(12px); border-bottom:1px solid #1e293b; box-shadow:0 6px 20px rgba(0,0,0,.28); }
+    .top-bar { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:10px 12px 7px; }
     .brand { display:flex; align-items:center; gap:7px; min-width:0; }
-    .brand img { width:20px; height:20px; border-radius:5px; }
-    .brand-name { font-size:13.5px; font-weight:800; color:#f8fafc; }
+    .brand img { width:21px; height:21px; border-radius:6px; box-shadow:0 2px 8px rgba(56,189,248,.25); }
+    .brand-name { font-size:13.5px; font-weight:800; color:#f8fafc; letter-spacing:-.01em; }
     .ver-tag { font-size:10.5px; color:#64748b; font-weight:600; }
-    .pill { font-size:10px; padding:2px 7px; border-radius:999px; background:#334155; color:#fff; font-weight:700; }
+    .pill { font-size:10px; padding:2px 8px; border-radius:999px; background:#334155; color:#fff; font-weight:800; letter-spacing:.02em; }
     .top-actions { display:flex; align-items:center; gap:5px; }
-    .save-pill { font-size:10px; color:#4ade80; opacity:0; transition:opacity .2s; }
+    .save-pill { font-size:10px; color:#4ade80; opacity:0; transition:opacity .2s; font-weight:700; }
     .save-pill.show { opacity:1; }
-    .update-strip { display:none; align-items:center; justify-content:space-between; gap:8px; padding:6px 12px; background:linear-gradient(90deg,rgba(37,99,235,.28),rgba(14,165,233,.2)); border-top:1px solid rgba(56,189,248,.35); font-size:11.5px; color:#bae6fd; }
-    .tab-bar { display:grid; grid-template-columns:1fr 1fr; gap:6px; padding:0 12px 8px; }
-    .tab-btn { padding:6px 8px; border-radius:8px; border:1px solid transparent; background:transparent; color:#94a3b8; font-size:12px; font-weight:700; cursor:pointer; }
-    .tab-btn.active { background:#1e293b; border-color:rgba(56,189,248,.45); color:#f8fafc; }
-    .content { padding:11px 12px 16px; }
-    .tab-pane { display:none; flex-direction:column; gap:10px; }
+    .update-strip { display:none; align-items:center; justify-content:space-between; gap:8px; padding:6px 12px; background:linear-gradient(90deg,rgba(37,99,235,.32),rgba(14,165,233,.24)); border-top:1px solid rgba(56,189,248,.4); font-size:11.5px; color:#dbeafe; font-weight:600; }
+
+    /* 更醒目的分段式 Tab 栏 */
+    .tab-bar { display:grid; grid-template-columns:1fr 1fr; gap:4px; margin:0 12px 9px; padding:3px; background:#0f172a; border:1px solid #1e293b; border-radius:10px; }
+    .tab-btn { display:inline-flex; align-items:center; justify-content:center; gap:5px; padding:7px 8px; border-radius:7px; border:1px solid transparent; background:transparent; color:#94a3b8; font-size:12px; font-weight:700; cursor:pointer; transition:all .16s ease; }
+    .tab-btn:hover { color:#e2e8f0; background:rgba(30,41,59,.55); }
+    .tab-btn.active { background:linear-gradient(180deg,#1e3a8a,#1d4ed8); border-color:#60a5fa; color:#ffffff; box-shadow:0 2px 10px rgba(37,99,235,.38); }
+    .tab-badge { font-size:9.5px; padding:1px 6px; border-radius:999px; background:rgba(15,23,42,.55); color:#bfdbfe; font-weight:800; }
+    .tab-badge.on { background:rgba(22,163,74,.9); color:#fff; }
+    .tab-badge.upd { background:#f59e0b; color:#0f172a; display:none; }
+
+    /* Tab 1 顶部一键总览开关条 */
+    .quick-strip { display:grid; grid-template-columns:repeat(4,1fr); gap:5px; }
+    .q-pill { display:flex; align-items:center; justify-content:center; gap:4px; padding:6px 4px; border-radius:8px; border:1px solid #26354d; background:#0f172a; color:#94a3b8; font-size:10.5px; font-weight:700; cursor:pointer; transition:all .15s ease; white-space:nowrap; }
+    .q-pill:hover { border-color:#475569; color:#f1f5f9; }
+    .q-dot { width:7px; height:7px; border-radius:50%; background:#475569; flex:0 0 auto; transition:all .15s ease; }
+    .q-pill.on { background:rgba(21,128,61,.26); border-color:#22c55e; color:#dcfce7; box-shadow:0 0 0 1px rgba(34,197,94,.2) inset; }
+    .q-pill.on .q-dot { background:#4ade80; box-shadow:0 0 6px #4ade80; }
+    .q-pill.on-blue { background:rgba(37,99,235,.26); border-color:#60a5fa; color:#dbeafe; }
+    .q-pill.on-blue .q-dot { background:#60a5fa; box-shadow:0 0 6px #60a5fa; }
+
+    .content { padding:10px 12px 16px; }
+    .tab-pane { display:none; flex-direction:column; gap:10px; animation:gwFade .15s ease; }
     .tab-pane.active { display:flex; }
-    .card { background:#131d31; border:1px solid #24324a; border-radius:10px; padding:10px 11px; }
+    @keyframes gwFade { from { opacity:.6; transform:translateY(2px); } to { opacity:1; transform:none; } }
+
+    .card { background:#111b2e; border:1px solid #22314a; border-left:3px solid #22314a; border-radius:11px; padding:10px 11px; transition:border-color .18s ease, box-shadow .18s ease, background .18s ease; }
+    .card.is-on { border-color:rgba(34,197,94,.52); border-left-color:#22c55e; background:linear-gradient(135deg,rgba(20,83,45,.18),#111b2e 65%); box-shadow:0 2px 12px rgba(22,163,74,.08); }
+    .card.is-on-blue { border-color:rgba(96,165,250,.52); border-left-color:#60a5fa; background:linear-gradient(135deg,rgba(30,58,138,.2),#111b2e 65%); }
     .card-hdr { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:7px; }
-    .card-title { font-size:12px; font-weight:700; color:#f1f5f9; }
+    .card-title-wrap { display:flex; align-items:center; gap:6px; min-width:0; }
+    .card-title { font-size:12px; font-weight:800; color:#f1f5f9; }
+    .state-tag { font-size:9.5px; font-weight:800; padding:1.5px 6px; border-radius:999px; background:#1e293b; color:#64748b; border:1px solid #334155; letter-spacing:.02em; }
+    .state-tag.on { background:rgba(22,163,74,.25); color:#86efac; border-color:#22c55e; }
+    .state-tag.on-blue { background:rgba(37,99,235,.28); color:#bfdbfe; border-color:#60a5fa; }
     .sub-hint { font-size:11px; color:#94a3b8; line-height:1.45; margin:0 0 7px; }
+
+    /* 高对比度滑动胶囊开关 (Sliding Pill Switch) */
+    input[type="checkbox"].gw-switch {
+      -webkit-appearance:none;
+      appearance:none;
+      position:relative;
+      width:44px;
+      height:24px;
+      border-radius:999px;
+      background:#334155;
+      border:1px solid #475569;
+      cursor:pointer;
+      flex:0 0 auto;
+      transition:background .18s ease, border-color .18s ease, box-shadow .18s ease;
+      margin:0;
+    }
+    input[type="checkbox"].gw-switch::before {
+      content:"";
+      position:absolute;
+      top:2px;
+      left:2px;
+      width:18px;
+      height:18px;
+      border-radius:50%;
+      background:#cbd5e1;
+      box-shadow:0 1px 4px rgba(0,0,0,.45);
+      transition:transform .18s cubic-bezier(.34,1.25,.64,1), background .18s ease;
+    }
+    input[type="checkbox"].gw-switch:checked {
+      background:#16a34a;
+      border-color:#4ade80;
+      box-shadow:0 0 0 3px rgba(34,197,94,.18);
+    }
+    input[type="checkbox"].gw-switch:checked::before {
+      transform:translateX(20px);
+      background:#ffffff;
+    }
+    input[type="checkbox"].gw-switch:focus-visible { outline:2px solid #38bdf8; outline-offset:2px; }
+    .gw-switch.sm { width:38px; height:21px; }
+    .gw-switch.sm::before { width:15px; height:15px; }
+    .gw-switch.sm:checked::before { transform:translateX(17px); }
+
+    /* 分段式 3 按钮模式选择器 */
+    .seg-group { display:grid; grid-template-columns:1.25fr 1fr .65fr; gap:4px; padding:3px; background:#090f1d; border:1px solid #24324a; border-radius:9px; margin-bottom:8px; }
+    .seg-btn { padding:6px 6px; border-radius:6px; border:1px solid transparent; background:transparent; color:#94a3b8; font-size:11px; font-weight:700; cursor:pointer; transition:all .15s ease; white-space:nowrap; }
+    .seg-btn:hover { color:#e2e8f0; background:rgba(30,41,59,.6); }
+    .seg-btn.active { background:#2563eb; border-color:#60a5fa; color:#fff; box-shadow:0 2px 8px rgba(37,99,235,.4); }
+    .seg-btn.off.active { background:#334155; border-color:#64748b; box-shadow:none; }
+
     .chip-wrap { display:flex; flex-wrap:wrap; gap:5px; margin-bottom:7px; }
-    .chip { display:inline-flex; align-items:center; gap:4px; padding:3px 8px; border-radius:999px; border:1px solid #334155; background:#0b1220; color:#94a3b8; font-size:11px; font-weight:600; cursor:pointer; }
-    .chip.on { background:rgba(21,128,61,.3); border-color:rgba(34,197,94,.7); color:#dcfce7; }
-    .chip.skill.on { background:rgba(109,40,217,.3); border-color:rgba(167,139,250,.72); color:#ede9fe; }
-    .chip-del { opacity:.55; font-size:12px; padding:0 2px; }
+    .chip { display:inline-flex; align-items:center; gap:5px; padding:4px 9px; border-radius:999px; border:1px solid #334155; background:#090f1d; color:#94a3b8; font-size:11px; font-weight:700; cursor:pointer; transition:all .14s ease; }
+    .chip.on { background:rgba(21,128,61,.38); border-color:#4ade80; color:#f0fdf4; box-shadow:0 0 0 1px rgba(74,222,128,.2); }
+    .chip.skill.on { background:rgba(109,40,217,.38); border-color:#a78bfa; color:#f5f3ff; }
+    .chip-del { opacity:.6; font-size:12px; padding:0 2px; }
+    .chip-del:hover { opacity:1; color:#fca5a5; }
     .suggest-wrap { display:flex; flex-wrap:wrap; gap:4px; margin-top:6px; align-items:center; }
-    .suggest-chip { padding:2px 7px; border-radius:999px; border:1px dashed rgba(56,189,248,.5); background:rgba(14,165,233,.12); color:#7dd3fc; font-size:10.5px; font-weight:600; cursor:pointer; }
-    .session-bind-card { background:linear-gradient(135deg,rgba(30,58,138,.28),rgba(15,23,42,.92)); border:1px solid rgba(56,189,248,.45); }
-    .session-id-pill { font-size:10px; padding:2px 7px; border-radius:999px; background:rgba(14,165,233,.2); border:1px solid rgba(56,189,248,.45); color:#bae6fd; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-weight:700; }
+    .suggest-chip { padding:2.5px 7px; border-radius:999px; border:1px dashed rgba(56,189,248,.55); background:rgba(14,165,233,.12); color:#7dd3fc; font-size:10.5px; font-weight:700; cursor:pointer; }
+    .session-bind-card { background:linear-gradient(135deg,rgba(30,58,138,.3),rgba(15,23,42,.95)); border:1px solid rgba(56,189,248,.48); border-left:3px solid #38bdf8; }
+    .session-id-pill { font-size:10px; padding:2px 7px; border-radius:999px; background:rgba(14,165,233,.22); border:1px solid rgba(56,189,248,.5); color:#bae6fd; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-weight:700; }
     .add-row { display:flex; gap:6px; }
-    .switch-row { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:7px 9px; border-radius:8px; background:#0b1220; border:1px solid #1e293b; margin-bottom:6px; }
+    .switch-row { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:7px 9px; border-radius:8px; background:#090f1d; border:1px solid #1e293b; margin-bottom:6px; transition:border-color .15s ease; }
     .switch-row:last-child { margin-bottom:0; }
+    .switch-row.row-on { border-color:rgba(34,197,94,.42); background:rgba(20,83,45,.12); }
     .switch-row label { flex:1; cursor:pointer; font-size:11.5px; color:#e2e8f0; }
     .field { margin-bottom:7px; }
     .field:last-child { margin-bottom:0; }
     .field label { display:block; font-size:11px; font-weight:600; color:#cbd5e1; margin-bottom:4px; }
-    input[type="text"], input[type="number"], select, textarea { width:100%; background:#0b1220; color:#f8fafc; border:1px solid #334155; border-radius:7px; padding:6px 8px; font-size:12px; font-family:inherit; }
+    input[type="text"], input[type="number"], select, textarea { width:100%; background:#090f1d; color:#f8fafc; border:1px solid #334155; border-radius:7px; padding:6px 8px; font-size:12px; font-family:inherit; }
+    input:focus, select:focus, textarea:focus { outline:none; border-color:#38bdf8; }
     textarea { resize:vertical; line-height:1.4; }
     .btn-row { display:flex; gap:6px; flex-wrap:wrap; }
-    button { padding:6px 9px; border-radius:7px; border:1px solid #334155; background:#1e293b; color:#e2e8f0; font-weight:600; font-size:11.5px; cursor:pointer; }
+    button { padding:6px 9px; border-radius:7px; border:1px solid #334155; background:#1e293b; color:#e2e8f0; font-weight:700; font-size:11.5px; cursor:pointer; }
     button:hover { background:#2c3c55; }
-    button.primary { background:#2563eb; border-color:#3b82f6; color:#fff; }
-    button.success { background:#15803d; border-color:#22c55e; color:#fff; }
+    button.primary { background:#2563eb; border-color:#60a5fa; color:#fff; }
+    button.success { background:#15803d; border-color:#4ade80; color:#fff; }
     button.warn { background:#9a3412; border-color:#fb923c; color:#ffedd5; }
     button.danger { background:#991b1b; border-color:#f87171; color:#fee2e2; }
-    .mini-btn { padding:3px 7px; font-size:11px; border-radius:6px; flex:0 0 auto; }
-    .mini-btn.has-upd { background:rgba(37,99,235,.35); border-color:#60a5fa; color:#bfdbfe; }
+    .mini-btn { padding:3.5px 8px; font-size:11px; border-radius:6px; flex:0 0 auto; }
+    .mini-btn.has-upd { background:rgba(37,99,235,.4); border-color:#60a5fa; color:#fff; }
     .session-list { display:flex; flex-direction:column; gap:5px; }
-    .session-row { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:6px 8px; border-radius:8px; background:#0b1220; border:1px solid #1e293b; }
-    .session-row.analyzer { border-color:rgba(56,189,248,.45); background:rgba(14,165,233,.08); }
+    .session-row { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:7px 9px; border-radius:8px; background:#090f1d; border:1px solid #1e293b; cursor:pointer; transition:all .14s ease; }
+    .session-row:hover { border-color:#38bdf8; background:#0f1d33; }
+    .session-row.bound { border-color:#38bdf8; background:rgba(14,165,233,.12); }
+    .session-row.analyzer { border-color:rgba(167,139,250,.48); background:rgba(109,40,217,.12); }
+    .s-dot { width:7px; height:7px; border-radius:50%; flex:0 0 auto; background:#16a34a; }
+    .s-dot.streaming { background:#f59e0b; box-shadow:0 0 6px #f59e0b; animation:gwPulse 1.2s infinite; }
+    .s-dot.err { background:#ef4444; box-shadow:0 0 6px #ef4444; }
+    .s-dot.opt { background:#3b82f6; }
+    @keyframes gwPulse { 0%,100%{ opacity:1; } 50%{ opacity:.4; } }
     .session-meta { min-width:0; flex:1; }
-    .session-title { font-size:11.5px; font-weight:600; color:#f1f5f9; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .session-title { font-size:11.5px; font-weight:700; color:#f1f5f9; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; display:flex; align-items:center; gap:5px; }
     .session-sub { font-size:10px; color:#94a3b8; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
     details summary { cursor:pointer; font-size:11.5px; color:#93c5fd; font-weight:600; user-select:none; }
-    .badge-inline { font-size:10px; padding:2px 7px; border-radius:999px; background:#1e293b; color:#93c5fd; font-weight:600; }
-    #toast { position:fixed; left:50%; bottom:12px; transform:translateX(-50%); padding:6px 12px; border-radius:999px; background:rgba(15,23,42,.96); border:1px solid #38bdf8; color:#f8fafc; font-size:11.5px; font-weight:600; z-index:99; display:none; white-space:nowrap; }
+    .badge-inline { font-size:10px; padding:2px 7px; border-radius:999px; background:#1e293b; color:#93c5fd; font-weight:700; }
+    #toast { position:fixed; left:50%; bottom:12px; transform:translateX(-50%); padding:6px 13px; border-radius:999px; background:rgba(15,23,42,.97); border:1px solid #38bdf8; color:#f8fafc; font-size:11.5px; font-weight:700; z-index:99; display:none; white-space:nowrap; box-shadow:0 8px 24px rgba(0,0,0,.45); }
   </style>
 </head>
 <body>
@@ -73,7 +157,7 @@
       <div class="brand">
         <img src="../icons/icon48.png" alt="GW" />
         <span class="brand-name">GeminiWatcher</span>
-        <span id="versionTag" class="ver-tag">v3.0.0</span>
+        <span id="versionTag" class="ver-tag">v3.0.2</span>
         <span id="livePhase" class="pill">IDLE</span>
       </div>
       <div class="top-actions">
@@ -86,17 +170,29 @@
       <span id="updateStripText">✨ 发现 GitHub 新版本</span>
       <button id="updateStripBtn" class="mini-btn primary">一键更新</button>
     </div>
-    <div class="tab-bar">
-      <button type="button" class="tab-btn active" data-tab="main">🎛️ 单会话主控</button>
-      <button type="button" class="tab-btn" data-tab="system">⚙️ 全局与 App 支持</button>
+    <div class="tab-bar" role="tablist">
+      <button type="button" class="tab-btn active" role="tab" data-tab="main" title="快捷键 Alt+1">
+        🎛️ 单会话主控 <span id="tabMainBadge" class="tab-badge">0 开</span>
+      </button>
+      <button type="button" class="tab-btn" role="tab" data-tab="system" title="快捷键 Alt+2">
+        ⚙️ 全局与 App <span id="tabSysBadge" class="tab-badge upd">NEW</span>
+      </button>
     </div>
   </div>
 
   <div class="content">
     <div id="pane-main" class="tab-pane active">
+      <!-- 顶部 4 键秒开/秒关总览条 -->
+      <div class="quick-strip">
+        <button type="button" id="quickMountBtn" class="q-pill" title="一键开关本会话 @ / 挂载"><span class="q-dot"></span><span>挂载</span></button>
+        <button type="button" id="quickOptBtn" class="q-pill" title="一键切换选项模式：主会话 / Hydrogen / 关"><span class="q-dot"></span><span>选项</span></button>
+        <button type="button" id="quickContBtn" class="q-pill" title="一键开关自动继续"><span class="q-dot"></span><span>继续</span></button>
+        <button type="button" id="quickApproveBtn" class="q-pill" title="一键开关自动审批"><span class="q-dot"></span><span>审批</span></button>
+      </div>
+
       <div class="card session-bind-card">
         <div class="card-hdr">
-          <span class="card-title">🔒 当前绑定会话（稀疏存储，零污染）</span>
+          <span class="card-title">🔒 当前绑定会话（独立隔离，零污染）</span>
           <span id="sessionIdBadge" class="session-id-pill">未连接</span>
         </div>
         <div class="field" style="margin-bottom:6px;">
@@ -110,12 +206,15 @@
         </div>
       </div>
 
-      <div class="card">
+      <div id="cardMount" class="card">
         <div class="card-hdr">
-          <span class="card-title">🔗 本会话悬浮 @插件 / /技能 开关</span>
-          <input type="checkbox" id="autoMountToolsEnabled" />
+          <div class="card-title-wrap">
+            <span class="card-title">🔗 悬浮 @插件 / /技能 挂载</span>
+            <span id="mountStateTag" class="state-tag">关</span>
+          </div>
+          <input type="checkbox" id="autoMountToolsEnabled" class="gw-switch" aria-label="开关本会话挂载" />
         </div>
-        <p class="sub-hint">点击仅切换开关，发送时自动前置。输入 <code>@插件</code> 或 <code>/技能</code>（默认 @）。</p>
+        <p class="sub-hint">点击标签仅切换开关，发送时自动前置。支持 <code>@插件</code>（绿）与 <code>/技能</code>（紫）。</p>
         <div id="mountToolsChipWrap" class="chip-wrap"></div>
         <div class="add-row">
           <input type="text" id="newToolInput" placeholder="如 @GitHub 或 /my-skill" />
@@ -124,26 +223,26 @@
         <div id="knownToolsSuggestWrap" class="suggest-wrap" style="display:none;"></div>
       </div>
 
-      <div class="card">
+      <div id="cardOption" class="card">
         <div class="card-hdr">
-          <span class="card-title">💡 下一步选项块（默认主会话直出）</span>
+          <div class="card-title-wrap">
+            <span class="card-title">💡 下一步选项块</span>
+            <span id="optionStateTag" class="state-tag on-blue">主会话</span>
+          </div>
         </div>
-        <div class="field">
-          <label for="optionMode">选项提取模式</label>
-          <select id="optionMode">
-            <option value="inline_skill">主会话附带 gw-options 选项块（推荐 · 0 额外标签页）</option>
-            <option value="separate_tab">独立 Hydrogen 分析页（按需拉起 · 闲置 5 分钟自动关）</option>
-            <option value="off">关闭选项提取</option>
-          </select>
+        <div class="seg-group" role="group" aria-label="选项提取模式">
+          <button type="button" class="seg-btn active" data-opt-mode="inline_skill">主会话选项块</button>
+          <button type="button" class="seg-btn" data-opt-mode="separate_tab">Hydrogen 按需</button>
+          <button type="button" class="seg-btn off" data-opt-mode="off">关闭</button>
         </div>
         <div id="inlineModeOptions">
           <div class="switch-row">
-            <label for="autoAppendOptionHint">发送时自动附带 1 行选项块提示（未上传 SKILL.md 时开箱即用）</label>
-            <input type="checkbox" id="autoAppendOptionHint" />
+            <label for="autoAppendOptionHint">发送时自动附带 1 行选项提示（未传 SKILL.md 时开箱即用）</label>
+            <input type="checkbox" id="autoAppendOptionHint" class="gw-switch sm" />
           </div>
           <div class="switch-row">
-            <label for="skillInstalledMode">我已在 Gemini App / Web 上传 SKILL.md（免追加提示行）</label>
-            <input type="checkbox" id="skillInstalledMode" />
+            <label for="skillInstalledMode">我已上传 SKILL.md（免追加提示行，0 额外 token）</label>
+            <input type="checkbox" id="skillInstalledMode" class="gw-switch sm" />
           </div>
           <div class="btn-row" style="margin-top:6px;">
             <button type="button" id="copySkillMdBtn" class="mini-btn success" style="flex:1;">📋 复制 SKILL.md</button>
@@ -155,18 +254,21 @@
             <label for="analyzerModelName">按需分析模型名</label>
             <input type="text" id="analyzerModelName" placeholder="Hydrogen" />
           </div>
-          <div id="analyzerStatusLine" style="font-size:11px;color:#93c5fd;margin-bottom:6px;">独立分析页：待命（默认 0 进程）</div>
+          <div id="analyzerStatusLine" style="font-size:11px;color:#93c5fd;margin-bottom:6px;">独立分析页：未启动（0 额外进程内存）</div>
           <div class="btn-row">
             <button type="button" id="analyzeNowBtn" class="primary" style="flex:1;">🔍 立即分析</button>
-            <button type="button" id="closeAnalyzerBtn" style="flex:1;">关闭分析页释放内存</button>
+            <button type="button" id="closeAnalyzerBtn" style="flex:1;">关闭释放内存</button>
           </div>
         </div>
       </div>
 
-      <div class="card">
+      <div id="cardContinue" class="card">
         <div class="card-hdr">
-          <span class="card-title">⏩ 本会话识别「继续」自动发送</span>
-          <input type="checkbox" id="autoContinueEnabled" />
+          <div class="card-title-wrap">
+            <span class="card-title">⏩ 识别「继续」自动发送</span>
+            <span id="continueStateTag" class="state-tag">关</span>
+          </div>
+          <input type="checkbox" id="autoContinueEnabled" class="gw-switch" aria-label="开关自动继续" />
         </div>
         <div class="field">
           <label for="continueText">自动发送文字</label>
@@ -180,10 +282,13 @@
         </details>
       </div>
 
-      <div class="card">
+      <div id="cardApprove" class="card">
         <div class="card-hdr">
-          <span class="card-title">⚡ 工具调用自动审批</span>
-          <input type="checkbox" id="autoApproveTools" />
+          <div class="card-title-wrap">
+            <span class="card-title">⚡ 工具调用自动审批</span>
+            <span id="approveStateTag" class="state-tag">关</span>
+          </div>
+          <input type="checkbox" id="autoApproveTools" class="gw-switch" aria-label="开关自动审批" />
         </div>
         <div class="field">
           <select id="autoApprovePriority">
@@ -196,7 +301,7 @@
           <div style="margin-top:6px;">
             <div class="switch-row">
               <label for="autoApproveBlacklistEnabled">命中高危词时暂停并告警</label>
-              <input type="checkbox" id="autoApproveBlacklistEnabled" />
+              <input type="checkbox" id="autoApproveBlacklistEnabled" class="gw-switch sm" />
             </div>
             <textarea id="autoApproveBlacklist" rows="2"></textarea>
           </div>
@@ -231,35 +336,35 @@
         </div>
         <div class="switch-row">
           <label for="autoUnstickEnabled">流中断/长期零字节时自动恢复（每回合至多 1 次）</label>
-          <input type="checkbox" id="autoUnstickEnabled" />
+          <input type="checkbox" id="autoUnstickEnabled" class="gw-switch sm" />
         </div>
-        <div class="field" style="margin-bottom:7px;">
+        <div class="field" style="margin:7px 0;">
           <label for="dotsStalledSec">零字节无进展超时 (秒，默认 75)</label>
           <input type="number" id="dotsStalledSec" min="20" max="300" step="5" value="75" />
         </div>
         <div class="switch-row">
           <label for="autoReloadOnStall">无原生重试按钮时安全刷新（1 次）</label>
-          <input type="checkbox" id="autoReloadOnStall" />
+          <input type="checkbox" id="autoReloadOnStall" class="gw-switch sm" />
         </div>
         <div class="switch-row">
           <label for="autoMigrateOnDeadlock">刷新仍卡死时自动新开会话续接</label>
-          <input type="checkbox" id="autoMigrateOnDeadlock" />
+          <input type="checkbox" id="autoMigrateOnDeadlock" class="gw-switch sm" />
         </div>
         <div class="switch-row">
           <label for="userTypingGuardEnabled">手动输入保护（打字时不自动发继续）</label>
-          <input type="checkbox" id="userTypingGuardEnabled" />
+          <input type="checkbox" id="userTypingGuardEnabled" class="gw-switch sm" />
         </div>
         <div class="switch-row">
           <label for="audioKeepAlive">静音 WebAudio 保活（默认关，仅流活跃时启用）</label>
-          <input type="checkbox" id="audioKeepAlive" />
+          <input type="checkbox" id="audioKeepAlive" class="gw-switch sm" />
         </div>
         <div class="switch-row">
           <label for="notifyOnEvents">桌面通知提醒</label>
-          <input type="checkbox" id="notifyOnEvents" />
+          <input type="checkbox" id="notifyOnEvents" class="gw-switch sm" />
         </div>
         <div class="switch-row">
           <label for="soundAlertEnabled">选项就绪轻提示音</label>
-          <input type="checkbox" id="soundAlertEnabled" />
+          <input type="checkbox" id="soundAlertEnabled" class="gw-switch sm" />
         </div>
       </div>
 
@@ -275,10 +380,10 @@
 
       <div class="card">
         <div class="card-hdr">
-          <span class="card-title">🐙 GitHub 并发自更新</span>
-          <span id="sysUpdateBadge" class="badge-inline">v3.0.0</span>
+          <span class="card-title">🐙 GitHub 增量防 503 自更新</span>
+          <span id="sysUpdateBadge" class="badge-inline">v3.0.2</span>
         </div>
-        <p id="sysUpdateSummary" class="sub-hint">并发下载 + 免 git pull 原地更新 + 云端规则热同步。</p>
+        <p id="sysUpdateSummary" class="sub-hint">SHA-256 增量跳过未变文件 + 温和并发防 503 + API 自动兜底。</p>
         <div class="btn-row" style="margin-bottom:8px;">
           <button type="button" id="openUpdaterBtn" class="success" style="flex:1.4;">🚀 自更新中心</button>
           <button type="button" id="checkUpdateBtn" style="flex:1;">检查更新</button>
@@ -286,11 +391,11 @@
         </div>
         <div class="switch-row">
           <label for="githubAutoCheckUpdate">定期检查 GitHub 新版本</label>
-          <input type="checkbox" id="githubAutoCheckUpdate" />
+          <input type="checkbox" id="githubAutoCheckUpdate" class="gw-switch sm" />
         </div>
         <div class="switch-row">
           <label for="githubAutoSyncRules">定期热同步云端选择器</label>
-          <input type="checkbox" id="githubAutoSyncRules" />
+          <input type="checkbox" id="githubAutoSyncRules" class="gw-switch sm" />
         </div>
       </div>
 
@@ -298,7 +403,7 @@
         <div class="btn-row">
           <button type="button" id="exportBtn" style="flex:1;">📥 导出当前会话运行日志</button>
         </div>
-        <p class="sub-hint" style="margin:6px 0 0;"><code>Alt+Shift+G</code> 开关自动继续 · <code>Alt+Shift+H</code> 显隐状态胶囊</p>
+        <p class="sub-hint" style="margin:6px 0 0;"><code>Alt+1/2</code> 切 Tab · <code>Alt+Shift+G</code> 开关自动继续 · <code>Alt+Shift+H</code> 显隐胶囊</p>
       </div>
     </div>
   </div>

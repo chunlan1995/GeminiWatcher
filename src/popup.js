@@ -1,9 +1,9 @@
 /**
- * GeminiWatcher v3.0.0 Event-Driven Popup Controller
- * - 移除 2s 三连轮询，改为 chrome.storage.session.onChanged 实时驱动
- * - 稀疏存储 s:<convId> / d:<tabId> + sessionIndex（单次点击仅 ~150B）
- * - 修复 storage.onChanged 覆写用户正在输入的文本框竞态
- * - 内置 SKILL.md 一键复制/下载（官方 Gemini App 原生支持）
+ * GeminiWatcher v3.0.2 Smart Tab & High-Visibility Switch Controller
+ * - 事件驱动（零 2s 轮询，监听 storage.session.onChanged）
+ * - 记忆上次 Tab + Alt+1/2 键盘切 Tab + Tab 实时启用项角标 / 更新徽标
+ * - 顶部 4 键秒开/秒关总览条 + 卡片高亮态 + 分段式 3 键选项模式选择器
+ * - 稀疏存储 s:<convId> / d:<tabId>（脏检查 index 与 knownMountToolNames）
  */
 const {
   EXTENSION_VERSION,
@@ -15,7 +15,6 @@ const {
   formatMountToken,
   normalizeMountTools,
   mergeKnownToolNames,
-  makeSessionKey,
   sessionKeyToStorageKey,
   deserializeSparseSession,
   serializeSparseSession,
@@ -32,6 +31,7 @@ let selectedSessionKey = "";
 let selectedTabId = null;
 let selectedConvId = "";
 let selectedTitle = "";
+let selectedOptionMode = "inline_skill";
 let userManuallySelectedKey = false;
 let mountTools = [];
 let sessionSaveTimer = null;
@@ -56,14 +56,83 @@ function flashSaved(label = "✓ 已保存") {
 }
 
 function switchTab(tabName) {
-  document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
-  document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("active", p.id === `pane-${tabName}`));
+  const target = tabName === "system" ? "system" : "main";
+  document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === target));
+  document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("active", p.id === `pane-${target}`));
+  try { localStorage.setItem("gw_popup_tab", target); } catch (_) {}
 }
 
-function renderOptionModeVisibility() {
-  const mode = document.getElementById("optionMode").value || "inline_skill";
-  document.getElementById("inlineModeOptions").style.display = mode === "inline_skill" ? "block" : "none";
-  document.getElementById("separateModeOptions").style.display = mode === "separate_tab" ? "block" : "none";
+function syncVisualSwitchStates() {
+  const mountOn = document.getElementById("autoMountToolsEnabled").checked;
+  const contOn = document.getElementById("autoContinueEnabled").checked;
+  const approveOn = document.getElementById("autoApproveTools").checked;
+  const activeToolsCnt = mountTools.filter((t) => t.enabled).length;
+  const optMode = selectedOptionMode || "inline_skill";
+
+  // 卡片高亮与状态胶囊
+  const setCardTag = (cardId, tagId, isOn, text, blue = false) => {
+    const card = document.getElementById(cardId);
+    const tag = document.getElementById(tagId);
+    if (card) {
+      card.classList.toggle("is-on", Boolean(isOn && !blue));
+      card.classList.toggle("is-on-blue", Boolean(isOn && blue));
+    }
+    if (tag) {
+      tag.textContent = text;
+      tag.className = "state-tag" + (isOn ? (blue ? " on-blue" : " on") : "");
+    }
+  };
+
+  setCardTag("cardMount", "mountStateTag", mountOn, mountOn ? (activeToolsCnt ? `开 · ${activeToolsCnt}` : "已开启") : "关");
+  setCardTag(
+    "cardOption",
+    "optionStateTag",
+    optMode !== "off",
+    optMode === "inline_skill" ? "主会话" : optMode === "separate_tab" ? "Hydrogen" : "关",
+    optMode !== "off"
+  );
+  setCardTag("cardContinue", "continueStateTag", contOn, contOn ? "已开启" : "关");
+  setCardTag("cardApprove", "approveStateTag", approveOn, approveOn ? "已开启" : "关");
+
+  // 顶部 4 键秒开/秒关总览条
+  const qMount = document.getElementById("quickMountBtn");
+  qMount.className = "q-pill" + (mountOn ? " on" : "");
+  qMount.lastElementChild.textContent = activeToolsCnt ? `挂载 ${activeToolsCnt}` : (mountOn ? "挂载开" : "挂载关");
+
+  const qOpt = document.getElementById("quickOptBtn");
+  qOpt.className = "q-pill" + (optMode !== "off" ? " on-blue" : "");
+  qOpt.lastElementChild.textContent = optMode === "inline_skill" ? "主会话" : optMode === "separate_tab" ? "Hydro" : "选项关";
+
+  const qCont = document.getElementById("quickContBtn");
+  qCont.className = "q-pill" + (contOn ? " on" : "");
+  qCont.lastElementChild.textContent = contOn ? "继续开" : "继续关";
+
+  const qApp = document.getElementById("quickApproveBtn");
+  qApp.className = "q-pill" + (approveOn ? " on" : "");
+  qApp.lastElementChild.textContent = approveOn ? "审批开" : "审批关";
+
+  // 分段式 3 按钮高亮
+  document.querySelectorAll(".seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.optMode === optMode);
+  });
+  document.getElementById("inlineModeOptions").style.display = optMode === "inline_skill" ? "block" : "none";
+  document.getElementById("separateModeOptions").style.display = optMode === "separate_tab" ? "block" : "none";
+
+  // 每个 switch-row 高亮
+  document.querySelectorAll(".switch-row").forEach((row) => {
+    const cb = row.querySelector('input[type="checkbox"]');
+    row.classList.toggle("row-on", Boolean(cb && cb.checked));
+  });
+
+  // Tab 1 实时启用计数徽标
+  const onCount =
+    (mountOn && activeToolsCnt > 0 ? 1 : 0) +
+    (optMode !== "off" ? 1 : 0) +
+    (contOn ? 1 : 0) +
+    (approveOn ? 1 : 0);
+  const badge = document.getElementById("tabMainBadge");
+  badge.textContent = `${onCount} 开`;
+  badge.className = "tab-badge" + (onCount > 0 ? " on" : "");
 }
 
 function renderSessionHeader() {
@@ -159,6 +228,7 @@ function renderKnownSuggestions() {
       if (!selectedSessionKey) return;
       mountTools.push({ name: p.name, prefix: p.prefix, enabled: true });
       renderChips();
+      syncVisualSwitchStates();
       saveSessionNow();
     });
     wrap.appendChild(btn);
@@ -182,7 +252,7 @@ function renderChips() {
     btn.type = "button";
     btn.className = `chip${tool.prefix === "/" ? " skill" : ""}${tool.enabled ? " on" : ""}`;
     const dot = document.createElement("span");
-    dot.textContent = tool.enabled ? "✓" : "○";
+    dot.textContent = tool.enabled ? "●" : "○";
     const name = document.createElement("span");
     name.textContent = formatMountToken(tool);
     const del = document.createElement("span");
@@ -192,11 +262,13 @@ function renderChips() {
       e.stopPropagation();
       mountTools.splice(idx, 1);
       renderChips();
+      syncVisualSwitchStates();
       saveSessionNow();
     });
     btn.addEventListener("click", () => {
       tool.enabled = !tool.enabled;
       renderChips();
+      syncVisualSwitchStates();
       saveSessionNow();
     });
     btn.append(dot, name, del);
@@ -217,6 +289,7 @@ function addNewTool() {
   }
   mountTools.push({ name: parsed.name, prefix: parsed.prefix, enabled: true });
   renderChips();
+  syncVisualSwitchStates();
   saveSessionNow();
 }
 
@@ -224,7 +297,7 @@ function buildSessionObj() {
   return {
     autoMountToolsEnabled: document.getElementById("autoMountToolsEnabled").checked,
     mountTools: mountTools.map((t) => ({ name: t.name, prefix: t.prefix, enabled: Boolean(t.enabled) })),
-    optionMode: document.getElementById("optionMode").value || "inline_skill",
+    optionMode: selectedOptionMode || "inline_skill",
     autoAppendOptionHint: document.getElementById("autoAppendOptionHint").checked,
     skillInstalledMode: document.getElementById("skillInstalledMode").checked,
     analyzerModelName: document.getElementById("analyzerModelName").value.trim() || "Hydrogen",
@@ -258,6 +331,7 @@ function saveSessionNow() {
   if (isHydrating || !selectedSessionKey) return;
   clearTimeout(sessionSaveTimer);
   sessionSaveTimer = null;
+  syncVisualSwitchStates();
   const sk = sessionKeyToStorageKey(selectedSessionKey);
   if (!sk) return;
 
@@ -302,6 +376,7 @@ function saveGlobalNow() {
   if (isHydrating) return;
   clearTimeout(globalSaveTimer);
   globalSaveTimer = null;
+  syncVisualSwitchStates();
   chrome.storage.local.set(buildGlobalObj(), () => flashSaved("✓ 全局已保存"));
 }
 
@@ -322,10 +397,10 @@ async function hydrateSessionForm(respectActiveInput = false) {
 
   isHydrating = true;
   mountTools = normalizeMountTools(sCfg.mountTools);
+  selectedOptionMode = sCfg.optionMode || "inline_skill";
   document.getElementById("autoMountToolsEnabled").checked = sCfg.autoMountToolsEnabled !== false;
   renderChips();
 
-  document.getElementById("optionMode").value = sCfg.optionMode || "inline_skill";
   document.getElementById("autoAppendOptionHint").checked = sCfg.autoAppendOptionHint !== false;
   document.getElementById("skillInstalledMode").checked = Boolean(sCfg.skillInstalledMode);
   if (activeId !== "analyzerModelName") document.getElementById("analyzerModelName").value = sCfg.analyzerModelName || "Hydrogen";
@@ -336,8 +411,8 @@ async function hydrateSessionForm(respectActiveInput = false) {
   document.getElementById("autoApprovePriority").value = sCfg.autoApprovePriority || "always_first";
   document.getElementById("autoApproveBlacklistEnabled").checked = sCfg.autoApproveBlacklistEnabled !== false;
   if (activeId !== "autoApproveBlacklist") document.getElementById("autoApproveBlacklist").value = sCfg.autoApproveBlacklist ?? DEFAULT_APPROVAL_BLACKLIST_GENERAL;
-  renderOptionModeVisibility();
   renderSessionHeader();
+  syncVisualSwitchStates();
   isHydrating = false;
 }
 
@@ -346,21 +421,25 @@ function renderGitHubStatus(upd, rulesCache) {
   const strip = document.getElementById("updateStrip");
   const topBtn = document.getElementById("openUpdaterTopBtn");
   const badge = document.getElementById("sysUpdateBadge");
+  const tabSysBadge = document.getElementById("tabSysBadge");
   if (upd && upd.hasUpdate) {
     strip.style.display = "flex";
     document.getElementById("updateStripText").textContent = `✨ 新版本 v${upd.remoteVersion} 可用（当前 v${curVer}）`;
     topBtn.classList.add("has-upd");
     topBtn.textContent = `新v${upd.remoteVersion}`;
     badge.textContent = `可更新 v${upd.remoteVersion}`;
+    tabSysBadge.style.display = "inline-block";
+    tabSysBadge.textContent = `v${upd.remoteVersion}`;
   } else {
     strip.style.display = "none";
     topBtn.classList.remove("has-upd");
     topBtn.textContent = "更新";
     badge.textContent = `最新 v${curVer}`;
+    tabSysBadge.style.display = "none";
   }
   const ruleText = rulesCache && rulesCache.syncedAt ? `规则 ${new Date(rulesCache.syncedAt).toLocaleTimeString().slice(0, 5)}` : "内置基线";
   const chkText = upd && upd.checkedAt ? `检查 ${new Date(upd.checkedAt).toLocaleTimeString().slice(0, 5)}` : "未检查";
-  document.getElementById("sysUpdateSummary").textContent = `${chkText} · ${ruleText}。并发下载免 git pull 原地更新。`;
+  document.getElementById("sysUpdateSummary").textContent = `${chkText} · ${ruleText}。SHA-256 增量防 503 更新。`;
 }
 
 async function refreshLiveStatus() {
@@ -397,41 +476,57 @@ async function refreshLiveStatus() {
         list.appendChild(empty);
       } else {
         for (const s of sessions) {
+          const isBound = !s.isAnalyzer && s.sessionKey === selectedSessionKey;
           const row = document.createElement("div");
-          row.className = "session-row" + (s.isAnalyzer ? " analyzer" : "");
+          row.className = "session-row" + (s.isAnalyzer ? " analyzer" : isBound ? " bound" : "");
+          const t = s.telemetry || {};
+          const dot = document.createElement("span");
+          const ph = t.blockedApprovalKeyword ? "BLOCKED" : (t.phase || "IDLE");
+          dot.className = "s-dot" + (ph === "STREAMING" || ph === "ANALYZING" ? " streaming" : ph === "DEADLOCKED" || ph === "BLOCKED" ? " err" : ph === "OPT_PICK" ? " opt" : "");
+
           const meta = document.createElement("div");
           meta.className = "session-meta";
           const title = document.createElement("div");
           title.className = "session-title";
           title.textContent = s.isAnalyzer ? "🧠 按需分析页（闲置自动关）" : `${s.active ? "● " : ""}${s.title}`;
-          const t = s.telemetry || {};
           const sub = document.createElement("div");
           sub.className = "session-sub";
           const tok = t.estTokens >= 1000 ? `${(t.estTokens / 1000).toFixed(1)}kT` : `${t.estTokens || 0}T`;
-          sub.textContent = s.isAnalyzer ? `Tab#${s.tabId}` : `${t.phase || "IDLE"} · ${tok} · 挂载${t.activeMountToolsCount || 0} · ${s.convId ? s.convId.slice(0, 6) : "草稿"}`;
+          const flags = [];
+          if (t.activeMountToolsCount) flags.push(`@${t.activeMountToolsCount}`);
+          if (t.autoContinueEnabled) flags.push("续");
+          if (t.autoApproveTools) flags.push("审");
+          sub.textContent = s.isAnalyzer ? `Tab#${s.tabId}` : `${ph} · ${tok}${flags.length ? " · " + flags.join(" ") : ""} · ${s.convId ? s.convId.slice(0, 6) : "草稿"}`;
           meta.append(title, sub);
+
           const actions = document.createElement("div");
           actions.style.cssText = "display:flex;gap:4px;";
           if (!s.isAnalyzer) {
-            const editBtn = document.createElement("button");
-            editBtn.className = s.sessionKey === selectedSessionKey ? "mini-btn primary" : "mini-btn";
-            editBtn.textContent = s.sessionKey === selectedSessionKey ? "当前" : "绑定";
-            editBtn.addEventListener("click", async () => {
+            const bindSession = async () => {
               selectedSessionKey = s.sessionKey;
               selectedTabId = s.tabId;
               selectedConvId = s.convId || "";
               selectedTitle = s.title || "";
               userManuallySelectedKey = true;
               await hydrateSessionForm(false);
-            });
+              refreshLiveStatus();
+            };
+            row.addEventListener("click", bindSession);
+            const editBtn = document.createElement("button");
+            editBtn.className = isBound ? "mini-btn primary" : "mini-btn";
+            editBtn.textContent = isBound ? "当前" : "绑定";
+            editBtn.addEventListener("click", (e) => { e.stopPropagation(); bindSession(); });
             actions.appendChild(editBtn);
           }
           const jumpBtn = document.createElement("button");
           jumpBtn.className = "mini-btn";
           jumpBtn.textContent = "定位";
-          jumpBtn.addEventListener("click", () => chrome.runtime.sendMessage({ type: "FOCUS_GEMINI_TAB", tabId: s.tabId }));
+          jumpBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            chrome.runtime.sendMessage({ type: "FOCUS_GEMINI_TAB", tabId: s.tabId });
+          });
           actions.appendChild(jumpBtn);
-          row.append(meta, actions);
+          row.append(dot, meta, actions);
           list.appendChild(row);
         }
       }
@@ -477,6 +572,50 @@ async function copyOrDownloadSkillMd(mode) {
 document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("versionTag").textContent = `v${chrome.runtime.getManifest().version || EXTENSION_VERSION}`;
   document.querySelectorAll(".tab-btn").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+  try {
+    const lastTab = localStorage.getItem("gw_popup_tab");
+    if (lastTab === "system") switchTab("system");
+  } catch (_) {}
+
+  document.addEventListener("keydown", (e) => {
+    if (e.altKey && e.key === "1") { e.preventDefault(); switchTab("main"); }
+    else if (e.altKey && e.key === "2") { e.preventDefault(); switchTab("system"); }
+  });
+
+  // 分段式选项模式按钮
+  document.querySelectorAll(".seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      selectedOptionMode = btn.dataset.optMode || "inline_skill";
+      saveSessionNow();
+    });
+  });
+
+  // 顶部 4 键秒开/秒关总览条
+  document.getElementById("quickMountBtn").addEventListener("click", () => {
+    const cb = document.getElementById("autoMountToolsEnabled");
+    cb.checked = !cb.checked;
+    saveSessionNow();
+    showToast(cb.checked ? "已开启本会话挂载" : "已关闭本会话挂载", cb.checked ? "#22c55e" : "#94a3b8");
+  });
+  document.getElementById("quickOptBtn").addEventListener("click", () => {
+    const order = ["inline_skill", "separate_tab", "off"];
+    selectedOptionMode = order[(order.indexOf(selectedOptionMode) + 1) % order.length];
+    saveSessionNow();
+    const label = { inline_skill: "主会话选项块", separate_tab: "Hydrogen 按需", off: "关闭选项" }[selectedOptionMode];
+    showToast(`选项模式：${label}`, "#60a5fa");
+  });
+  document.getElementById("quickContBtn").addEventListener("click", () => {
+    const cb = document.getElementById("autoContinueEnabled");
+    cb.checked = !cb.checked;
+    saveSessionNow();
+    showToast(cb.checked ? "已开启自动继续" : "已关闭自动继续", cb.checked ? "#22c55e" : "#94a3b8");
+  });
+  document.getElementById("quickApproveBtn").addEventListener("click", () => {
+    const cb = document.getElementById("autoApproveTools");
+    cb.checked = !cb.checked;
+    saveSessionNow();
+    showToast(cb.checked ? "已开启工具自动审批" : "已关闭自动审批", cb.checked ? "#22c55e" : "#94a3b8");
+  });
 
   const raw = await chrome.storage.local.get(null);
   const { config: cfg, setPatch, removeKeys } = migrateToV3Storage(raw || {});
@@ -502,8 +641,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   renderGitHubStatus(raw.githubUpdateState, raw.remoteRulesCache);
   await refreshLiveStatus();
   if (selectedSessionKey) await hydrateSessionForm(false);
+  else syncVisualSwitchStates();
 
-  // 无 2s 轮询！仅监听 session storage 变化即时刷新状态
   if (chrome.storage.session && chrome.storage.session.onChanged) {
     chrome.storage.session.onChanged.addListener(() => refreshLiveStatus());
   }
@@ -547,11 +686,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (e.key === "Enter") { e.preventDefault(); addNewTool(); }
   });
 
-  ["autoMountToolsEnabled", "optionMode", "autoAppendOptionHint", "skillInstalledMode", "autoContinueEnabled", "autoApproveTools", "autoApprovePriority", "autoApproveBlacklistEnabled"].forEach((id) => {
-    document.getElementById(id).addEventListener("change", () => {
-      if (id === "optionMode") renderOptionModeVisibility();
-      saveSessionNow();
-    });
+  ["autoMountToolsEnabled", "autoAppendOptionHint", "skillInstalledMode", "autoContinueEnabled", "autoApproveTools", "autoApprovePriority", "autoApproveBlacklistEnabled"].forEach((id) => {
+    document.getElementById(id).addEventListener("change", saveSessionNow);
   });
   ["analyzerModelName", "continueText", "continueTriggerKeywords", "autoApproveBlacklist"].forEach((id) => {
     document.getElementById(id).addEventListener("input", scheduleSessionSave);
@@ -613,7 +749,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     URL.revokeObjectURL(url);
   });
 
-  // 修复覆写用户输入竞态：跳过当前会话保存防抖期或正在聚焦编辑的输入框
   chrome.storage.onChanged.addListener((changes) => {
     const curSk = sessionKeyToStorageKey(selectedSessionKey);
     if (curSk && changes[curSk] && !sessionSaveTimer) hydrateSessionForm(true);

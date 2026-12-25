@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "minExtensionVersion": "3.0.1",
+  "minExtensionVersion": "3.0.2",
   "updatedAt": "2026-12-25T00:00:00Z",
   "notes": "GeminiWatcher v3.0.0 云端选择器基线（单一真相源，与 src/presets.js 强校验一致）",
   "selectors": {

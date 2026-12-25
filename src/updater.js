@@ -173,7 +173,29 @@ async function removeRelativeFileSafe(root, relPath) {
   }
 }
 
-async function fetchRemoteFileList(repo, branch, token) {
+async function sha256Hex(buffer) {
+  const hashBuf = await crypto.subtle.digest("SHA-256", buffer);
+  return Array.from(new Uint8Array(hashBuf))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function readLocalFileHashIfExists(root, relPath) {
+  try {
+    const parts = relPath.split("/").filter(Boolean);
+    let cur = root;
+    for (let i = 0; i < parts.length - 1; i++) {
+      cur = await cur.getDirectoryHandle(parts[i], { create: false });
+    }
+    const fh = await cur.getFileHandle(parts[parts.length - 1], { create: false });
+    const file = await fh.getFile();
+    return await sha256Hex(await file.arrayBuffer());
+  } catch (_) {
+    return "";
+  }
+}
+
+async function fetchRemoteFileManifest(repo, branch, token) {
   const rawBase = `https://raw.githubusercontent.com/${repo}/${branch}`;
   const rawHeaders = token ? { Authorization: `Bearer ${token}` } : {};
   try {
@@ -182,12 +204,17 @@ async function fetchRemoteFileList(repo, branch, token) {
       headers: rawHeaders
     });
     if (res.ok) {
-      const data = await res.json();
+      const text = await res.text();
+      const data = JSON.parse(text);
       if (data && Array.isArray(data.files)) {
         const safeFiles = data.files.filter(isSafeRelativePath);
         if (safeFiles.includes("manifest.json")) {
-          appendLog(`通过 file-manifest.json 获取 ${safeFiles.length} 个文件`);
-          return safeFiles;
+          appendLog(`通过 file-manifest.json 获取 ${safeFiles.length} 个文件清单`);
+          return {
+            files: safeFiles,
+            fileHashes: data.fileHashes && typeof data.fileHashes === "object" ? data.fileHashes : {},
+            manifestRawBuf: new TextEncoder().encode(text).buffer
+          };
         }
       }
     }
@@ -205,31 +232,39 @@ async function fetchRemoteFileList(repo, branch, token) {
     .filter((item) => item && item.type === "blob" && isSafeRelativePath(item.path))
     .map((item) => item.path);
   if (!files.includes("manifest.json")) throw new Error("远程仓库缺少 manifest.json");
-  appendLog(`通过 GitHub Trees API 获取 ${files.length} 个文件`);
-  return files;
+  appendLog(`通过 GitHub Trees API 获取 ${files.length} 个文件清单`);
+  return { files, fileHashes: {}, manifestRawBuf: null };
 }
 
-const DOWNLOAD_CONCURRENCY = 3;
+const DOWNLOAD_CONCURRENCY = 2;
+const REQUEST_PACING_MS = 280;
 const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
-const RETRY_DELAYS_MS = [400, 900, 1800];
+const RETRY_DELAYS_MS = [500, 1200, 2400];
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function fetchFileWithRetryAndFallback(repo, branch, rel, token) {
-  const rawUrl = `https://raw.githubusercontent.com/${repo}/${branch}/${rel}?_gw=${Date.now()}`;
+async function fetchFileWithRetryAndFallback(repo, branch, rel, token, expectedSha = "") {
+  // 去掉单文件 ?_gw= 缓存击穿参数，让 GitHub CDN / 代理友好缓存，降低突发 503 概率
+  const rawUrl = `https://raw.githubusercontent.com/${repo}/${branch}/${rel}`;
   const rawHeaders = token ? { Authorization: `Bearer ${token}` } : {};
   let lastErr = "";
 
-  // 1. raw.githubusercontent.com + 指数退避重试（抗 GitHub CDN / 代理瞬时 503/502/429）
   for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
     try {
-      const res = await fetch(rawUrl, { cache: "no-store", headers: rawHeaders });
+      const res = await fetch(rawUrl, { cache: "no-cache", headers: rawHeaders });
       if (res.ok) {
         const buf = await res.arrayBuffer();
-        if (buf && buf.byteLength > 0) return { buf, via: "raw" };
-        lastErr = "空文件";
+        if (buf && buf.byteLength > 0) {
+          if (expectedSha && (await sha256Hex(buf)) !== expectedSha) {
+            lastErr = "SHA-256 校验不一致";
+          } else {
+            return { buf, via: "raw" };
+          }
+        } else {
+          lastErr = "空文件";
+        }
       } else {
         lastErr = `HTTP ${res.status}`;
         if (!RETRYABLE_STATUSES.has(res.status)) break;
@@ -238,12 +273,12 @@ async function fetchFileWithRetryAndFallback(repo, branch, rel, token) {
       lastErr = String(err.message || err);
     }
     if (attempt < RETRY_DELAYS_MS.length) {
-      appendLog(`⚠️ ${rel} 拉取遇到 ${lastErr}，${RETRY_DELAYS_MS[attempt]}ms 后重试 (${attempt + 1}/${RETRY_DELAYS_MS.length})...`);
+      appendLog(`⚠️ ${rel} 遇到 ${lastErr}，${RETRY_DELAYS_MS[attempt]}ms 后重试 (${attempt + 1}/${RETRY_DELAYS_MS.length})`);
       await sleep(RETRY_DELAYS_MS[attempt]);
     }
   }
 
-  // 2. 自动兜底至 GitHub Contents API（复用现有 host_permissions，无需新增权限）
+  // 自动兜底至 GitHub Contents API（复用现有 host_permissions，无需新增权限）
   const apiUrl = `https://api.github.com/repos/${repo}/contents/${rel}?ref=${encodeURIComponent(branch)}`;
   const apiHeaders = { Accept: "application/vnd.github.raw+json" };
   if (token) apiHeaders.Authorization = `Bearer ${token}`;
@@ -254,26 +289,36 @@ async function fetchFileWithRetryAndFallback(repo, branch, rel, token) {
   }
   const buf = await apiRes.arrayBuffer();
   if (!buf || buf.byteLength === 0) throw new Error(`下载的 ${rel} 为空文件，已中止`);
+  if (expectedSha && (await sha256Hex(buf)) !== expectedSha) {
+    throw new Error(`${rel} SHA-256 校验失败，已中止写入`);
+  }
   return { buf, via: "api" };
 }
 
-async function downloadAllParallel(files, repo, branch, token) {
+async function downloadChangedFilesPaced(filesToFetch, repo, branch, token, fileHashes) {
   const staged = new Map();
   let nextIdx = 0;
   let completed = 0;
 
   async function worker() {
-    while (nextIdx < files.length) {
-      const rel = files[nextIdx++];
-      const { buf, via } = await fetchFileWithRetryAndFallback(repo, branch, rel, token);
+    while (nextIdx < filesToFetch.length) {
+      const rel = filesToFetch[nextIdx++];
+      if (completed > 0) await sleep(REQUEST_PACING_MS);
+      const { buf, via } = await fetchFileWithRetryAndFallback(
+        repo,
+        branch,
+        rel,
+        token,
+        fileHashes[rel] || ""
+      );
       staged.set(rel, buf);
       completed += 1;
-      appendLog(`下载 (${completed}/${files.length}): ${rel}${via === "api" ? " [API]" : ""}`);
-      setProgress(12 + (completed / files.length) * 60);
+      appendLog(`下载 (${completed}/${filesToFetch.length}): ${rel}${via === "api" ? " [API]" : ""}`);
+      setProgress(16 + (completed / filesToFetch.length) * 56);
     }
   }
 
-  const workers = Array.from({ length: Math.min(DOWNLOAD_CONCURRENCY, files.length) }, () => worker());
+  const workers = Array.from({ length: Math.min(DOWNLOAD_CONCURRENCY, filesToFetch.length) }, () => worker());
   await Promise.all(workers);
   return staged;
 }
@@ -305,24 +350,60 @@ async function runInPlaceSelfUpdate() {
     const token = String(stored.githubToken || "").trim();
     const prevState = stored.githubUpdateState || {};
 
-    appendLog(`并发连接 GitHub 源: ${repo}@${branch} (池=${DOWNLOAD_CONCURRENCY})`);
+    appendLog(`连接 GitHub 源: ${repo}@${branch} (温和并发=${DOWNLOAD_CONCURRENCY}, 间隔=${REQUEST_PACING_MS}ms, 增量校验)`);
     setProgress(8);
 
-    const files = await fetchRemoteFileList(repo, branch, token);
-    const staged = await downloadAllParallel(files, repo, branch, token);
+    const { files, fileHashes, manifestRawBuf } = await fetchRemoteFileManifest(repo, branch, token);
+    const staged = new Map();
+    const toDownload = [];
+    let skippedCount = 0;
 
-    const parsedManifest = JSON.parse(new TextDecoder("utf-8").decode(staged.get("manifest.json")));
+    for (const rel of files) {
+      if (rel === "config/file-manifest.json" && manifestRawBuf) {
+        staged.set(rel, manifestRawBuf);
+        skippedCount += 1;
+        continue;
+      }
+      const expectedSha = fileHashes[rel];
+      if (expectedSha) {
+        const localSha = await readLocalFileHashIfExists(dirHandle, rel);
+        if (localSha && localSha === expectedSha) {
+          skippedCount += 1;
+          continue;
+        }
+      }
+      toDownload.push(rel);
+    }
+
+    if (skippedCount > 0) {
+      appendLog(`⚡ 跳过 ${skippedCount} 个未变动文件（含复用清单），仅需下载 ${toDownload.length} 个变更文件`);
+    }
+    setProgress(16);
+
+    if (toDownload.length > 0) {
+      const downloaded = await downloadChangedFilesPaced(toDownload, repo, branch, token, fileHashes);
+      for (const [rel, buf] of downloaded.entries()) staged.set(rel, buf);
+    }
+
+    let manifestText = "";
+    if (staged.has("manifest.json")) {
+      manifestText = new TextDecoder("utf-8").decode(staged.get("manifest.json"));
+    } else {
+      const localMf = await (await dirHandle.getFileHandle("manifest.json")).getFile();
+      manifestText = await localMf.text();
+    }
+    const parsedManifest = JSON.parse(manifestText);
     if (parsedManifest.manifest_version !== 3 || !parsedManifest.version) {
       throw new Error("远程 manifest.json 校验失败，已中止写入。");
     }
-    appendLog(`✅ 完整性校验通过：v${parsedManifest.version} (${staged.size} 个文件)`);
+    appendLog(`✅ SHA-256 完整性校验通过：v${parsedManifest.version}（写入 ${staged.size} 个，跳过 ${skippedCount} 个）`);
     setProgress(75);
 
     let written = 0;
     for (const [rel, buf] of staged.entries()) {
       await writeRelativeFile(dirHandle, rel, buf);
       written += 1;
-      setProgress(75 + (written / staged.size) * 18);
+      setProgress(75 + (written / Math.max(1, staged.size)) * 18);
     }
 
     // 清理旧版本遗留、新版已删除的文件（仅限白名单）

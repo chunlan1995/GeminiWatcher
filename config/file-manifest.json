@@ -1,5 +1,5 @@
 {
-  "version": "3.0.1",
+  "version": "3.0.2",
   "repo": "chunlan1995/GeminiWatcher",
   "branch": "main",
   "files": [
@@ -21,5 +21,24 @@
     "src/updater.html",
     "src/updater.js",
     "README.md"
-  ]
+  ],
+  "fileHashes": {
+    "manifest.json": "dca58ebbbac24003c14c267b848f3f993662e424d4b20ff00b5876dd1fd47a65",
+    "config/remote-rules.json": "5b409fcf388e31f3fcafc692f4937b2f08a431b673c736fbef102e87dae3b088",
+    "config/geminiwatcher-SKILL.md": "b4a716ed669be4ffe2764e4811a429723d607c53b8716ac3453a2ed71ebd0d5d",
+    "icons/icon16.png": "60e18b698c882459812719bbf0b57287976d8f9fbcbc3d6acf2ea76c2ced844f",
+    "icons/icon48.png": "2ce48298b8d59fb73625ca3295169137621d6d0d7fd58c485eb670bd89871df9",
+    "icons/icon128.png": "f1f8ba293f09057353c8b34d78a29304d5c66976b0930084d62305248465981b",
+    "src/presets.js": "58254647611d31c048f17d1245a85459687bf78896875e6383abc4b98094290c",
+    "src/injected.js": "e5491699bd0ce380046f0fd35c3a4bec25b446db96a22030c07a7c767a8df5b4",
+    "src/background.js": "6fc452aeef970eafc282cf8cdff0ecaaf5c28385746de2f83c3213ff54176fa3",
+    "src/content-ui.js": "e5731a609ec35f9c0f36dfe2452eea1a74d9b22c527e42d11126ca83a069e356",
+    "src/content-analyzer.js": "432ffd09f573073d2314a2d0e7a21bc97bfc1c4b4fc43338dafd152c4d28a900",
+    "src/content.js": "920f5d979e522c15d79bf4b465a6d45db75390d67fc11ad963eeb30bc3f33aad",
+    "src/popup.html": "fba6b130e54064f821c257cc4e1448a9a457388b22479288c59b50e44ad3ea92",
+    "src/popup.js": "1838e4d035ebbae2b217dc86bea4cf38b1c40b949f7ac36e853c62c6cdceb7b4",
+    "src/updater.html": "77be6a2a80515ba7e5ad6b1d85d411004253e9ecfed24c4e53764ca0f31175e1",
+    "src/updater.js": "5fc1c8931939a545a3327caf3eb0a1f8689200bade5b6932866fac0025133290",
+    "README.md": "1818c7df2e624e2da289bdc358970b310a04c941c48e5a87cdd83c699e2ea590"
+  }
 }

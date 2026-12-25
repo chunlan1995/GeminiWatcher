@@ -66,27 +66,30 @@
     .options-tray.expanded .opt-sub { -webkit-line-clamp:unset; display:block; white-space:pre-wrap; word-break:break-word; }
     .opt-send-btn { flex:0 0 auto; width:22px; height:22px; border-radius:6px; border:1px solid rgba(148,163,184,.26); background:rgba(15,23,42,.8); color:#93c5fd; font-size:11px; font-weight:700; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; }
     .opt-send-btn:hover { background:#2563eb; border-color:#3b82f6; color:#fff; }
-    .bar { display:flex; align-items:center; flex-wrap:wrap; gap:5px; padding:5px 8px; background:rgba(15,23,42,.92); backdrop-filter:blur(12px); border:1px solid rgba(148,163,184,.24); border-radius:11px; box-shadow:0 8px 22px rgba(0,0,0,.35); color:#e2e8f0; font-size:11.5px; }
-    .bar-label { font-size:11px; font-weight:700; color:#93c5fd; white-space:nowrap; cursor:help; }
-    .chips { display:flex; align-items:center; flex-wrap:wrap; gap:4px; }
+    .bar { display:flex; align-items:center; flex-wrap:wrap; gap:6px; padding:6px 10px; background:rgba(9,15,29,.94); backdrop-filter:blur(14px); border:1px solid rgba(148,163,184,.28); border-radius:12px; box-shadow:0 8px 24px rgba(0,0,0,.42); color:#e2e8f0; font-size:11.5px; }
+    .bar-label { font-size:11px; font-weight:800; color:#bae6fd; background:rgba(14,165,233,.16); border:1px solid rgba(56,189,248,.38); border-radius:999px; padding:2px 7px; white-space:nowrap; cursor:help; }
+    .chips { display:flex; align-items:center; flex-wrap:wrap; gap:5px; }
     .empty-tip { font-size:10.5px; color:#64748b; }
-    .chip { display:inline-flex; align-items:center; gap:3px; padding:2.5px 7px; border-radius:999px; border:1px solid rgba(148,163,184,.28); background:rgba(30,41,59,.74); color:#94a3b8; font-size:11px; font-weight:600; cursor:pointer; }
-    .chip.on { background:rgba(21,128,61,.32); border-color:rgba(34,197,94,.72); color:#dcfce7; }
-    .chip.skill.on { background:rgba(109,40,217,.32); border-color:rgba(167,139,250,.75); color:#ede9fe; }
-    .chip-del { margin-left:2px; opacity:.5; font-size:12px; line-height:1; padding:0 2px; border-radius:50%; }
-    .chip-del:hover { opacity:1; color:#fca5a5; background:rgba(239,68,68,.2); }
-    .add-btn { padding:2.5px 7px; border-radius:999px; border:1px dashed rgba(96,165,250,.55); background:transparent; color:#93c5fd; font-size:10.5px; font-weight:600; cursor:pointer; }
+    .chip { display:inline-flex; align-items:center; gap:4px; padding:3px 9px; border-radius:999px; border:1px solid rgba(148,163,184,.32); background:rgba(30,41,59,.78); color:#94a3b8; font-size:11px; font-weight:700; cursor:pointer; transition:all .14s ease; }
+    .chip:hover { border-color:rgba(203,213,225,.6); color:#f1f5f9; }
+    .chip.on { background:rgba(21,128,61,.45); border-color:#4ade80; color:#f0fdf4; box-shadow:0 0 0 1px rgba(74,222,128,.22), 0 0 8px rgba(34,197,94,.22); }
+    .chip.skill.on { background:rgba(109,40,217,.45); border-color:#a78bfa; color:#f5f3ff; box-shadow:0 0 0 1px rgba(167,139,250,.22), 0 0 8px rgba(139,92,246,.22); }
+    .chip-del { margin-left:2px; opacity:.55; font-size:12px; line-height:1; padding:0 2px; border-radius:50%; }
+    .chip-del:hover { opacity:1; color:#fca5a5; background:rgba(239,68,68,.24); }
+    .add-btn { padding:3px 8px; border-radius:999px; border:1px dashed rgba(96,165,250,.65); background:rgba(37,99,235,.08); color:#93c5fd; font-size:10.5px; font-weight:700; cursor:pointer; }
+    .add-btn:hover { background:rgba(37,99,235,.22); color:#fff; }
     .add-wrap { display:none; align-items:center; gap:4px; }
-    .add-input { width:146px; padding:2.5px 7px; border-radius:6px; border:1px solid #38bdf8; background:#020617; color:#f8fafc; font-size:11px; outline:none; }
+    .add-input { width:148px; padding:3px 8px; border-radius:6px; border:1px solid #38bdf8; background:#020617; color:#f8fafc; font-size:11px; outline:none; }
     .suggest-wrap { display:none; align-items:center; flex-wrap:wrap; gap:3px; }
-    .suggest-chip { padding:2px 6px; border-radius:999px; border:1px dashed rgba(56,189,248,.48); background:rgba(14,165,233,.12); color:#7dd3fc; font-size:10.5px; font-weight:600; cursor:pointer; }
-    .sep { width:1px; height:13px; background:rgba(148,163,184,.22); margin:0 2px; }
-    .ctrl-pill { padding:2.5px 7px; border-radius:999px; border:1px solid rgba(148,163,184,.25); background:rgba(30,41,59,.68); color:#94a3b8; font-size:10.5px; font-weight:600; cursor:pointer; white-space:nowrap; }
-    .ctrl-pill.on { background:rgba(15,118,110,.36); border-color:#14b8a6; color:#ccfbf1; }
-    .ctrl-pill.on-blue { background:rgba(37,99,235,.32); border-color:#60a5fa; color:#dbeafe; }
-    .ctrl-pill.warn { background:rgba(234,88,12,.34); border-color:#fb923c; color:#ffedd5; display:none; align-items:center; }
+    .suggest-chip { padding:2.5px 7px; border-radius:999px; border:1px dashed rgba(56,189,248,.52); background:rgba(14,165,233,.14); color:#7dd3fc; font-size:10.5px; font-weight:700; cursor:pointer; }
+    .sep { width:1px; height:15px; background:rgba(148,163,184,.26); margin:0 2px; }
+    .ctrl-pill { display:inline-flex; align-items:center; gap:4px; padding:3px 9px; border-radius:999px; border:1px solid rgba(148,163,184,.28); background:rgba(30,41,59,.72); color:#94a3b8; font-size:10.5px; font-weight:700; cursor:pointer; white-space:nowrap; transition:all .14s ease; }
+    .ctrl-pill:hover { color:#f8fafc; border-color:rgba(148,163,184,.55); }
+    .ctrl-pill.on { background:rgba(15,118,110,.48); border-color:#2dd4bf; color:#f0fdfa; box-shadow:0 0 8px rgba(20,184,166,.22); }
+    .ctrl-pill.on-blue { background:rgba(37,99,235,.44); border-color:#60a5fa; color:#eff6ff; box-shadow:0 0 8px rgba(59,130,246,.22); }
+    .ctrl-pill.warn { background:rgba(234,88,12,.42); border-color:#fb923c; color:#ffedd5; display:none; align-items:center; }
     .ctrl-pill:disabled { opacity:.55; cursor:wait; }
-    .status-txt { font-size:10.5px; color:#93c5fd; margin-left:auto; white-space:nowrap; }
+    .status-txt { font-size:10.5px; color:#93c5fd; margin-left:auto; white-space:nowrap; font-weight:600; }
   `;
 
   const HUD_CSS = `
@@ -445,7 +448,7 @@
                   callbacks.onToggleMountTool(idx);
                 }
               },
-              h("span", {}, tool.enabled ? "✓" : "○"),
+              h("span", {}, tool.enabled ? "●" : "○"),
               h("span", {}, token),
               h(
                 "span",
@@ -501,17 +504,24 @@
     mountBarRefs.addInputWrap.style.display = mountBarAdding ? "inline-flex" : "none";
     mountBarRefs.addTriggerBtn.style.display = mountBarAdding ? "none" : "inline-flex";
 
+    const activeMountCnt = tools.filter((t) => t.enabled).length;
+    const om = config.optionMode || "inline_skill";
+    const totalOn =
+      (config.autoMountToolsEnabled && activeMountCnt > 0 ? 1 : 0) +
+      (om !== "off" ? 1 : 0) +
+      (config.autoContinueEnabled ? 1 : 0);
+    mountBarRefs.barLabel.textContent = totalOn ? `🔒本会话 · ${totalOn}开` : "🔒本会话";
+
     mountBarRefs.autoContBtn.className = config.autoContinueEnabled ? "ctrl-pill on" : "ctrl-pill";
-    mountBarRefs.autoContBtn.textContent = config.autoContinueEnabled ? "⏩继续:开" : "⏩继续:关";
+    mountBarRefs.autoContBtn.textContent = config.autoContinueEnabled ? "● 继续·开" : "○ 继续·关";
 
     const modeLabels = {
-      inline_skill: "💡选项:主会话",
-      separate_tab: "🧠选项:Hydrogen",
-      off: "选项:关"
+      inline_skill: "● 选项·主会话",
+      separate_tab: "● 选项·Hydrogen",
+      off: "○ 选项·关"
     };
-    const om = config.optionMode || "inline_skill";
     mountBarRefs.optModeBtn.className = om !== "off" ? "ctrl-pill on-blue" : "ctrl-pill";
-    mountBarRefs.optModeBtn.textContent = modeLabels[om] || "💡选项:主会话";
+    mountBarRefs.optModeBtn.textContent = modeLabels[om] || "● 选项·主会话";
 
     if (runtime.isAnalyzingOptions) {
       mountBarRefs.analyzeNowBtn.textContent = "分析中...";

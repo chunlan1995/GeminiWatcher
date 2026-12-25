@@ -6,7 +6,7 @@
  * - @插件/应用 与 /技能 混合前缀挂载 + 高速判空/JSON 解析 + 误判修复版继续检测
  */
 (() => {
-  const EXTENSION_VERSION = "3.0.1";
+  const EXTENSION_VERSION = "3.0.2";
 
   const GITHUB_DEFAULTS = {
     repo: "chunlan1995/GeminiWatcher",

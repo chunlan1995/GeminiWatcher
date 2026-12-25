@@ -284,11 +284,34 @@ test("popup.js eliminates 2s polling setInterval", () => {
   assert.strictEqual(/setInterval\(/.test(code), false, "popup.js must be event-driven without setInterval polling");
 });
 
-test("updater.js includes exponential backoff retry and GitHub Contents API fallback", () => {
+test("updater.js uses SHA-256 delta skip, gentle pacing, retry backoff, and Contents API fallback without per-file cache-busting", () => {
   const code = fs.readFileSync(path.join(ROOT, "src/updater.js"), "utf8");
   assert.strictEqual(code.includes("RETRYABLE_STATUSES"), true);
-  assert.strictEqual(code.includes("503"), true);
+  assert.strictEqual(code.includes("REQUEST_PACING_MS"), true);
+  assert.strictEqual(code.includes("sha256Hex"), true);
   assert.strictEqual(code.includes("api.github.com/repos/${repo}/contents/"), true);
+  assert.strictEqual(code.includes("/${rel}?_gw="), false, "individual file URLs must not bust CDN cache");
+});
+
+test("config/file-manifest.json fileHashes match every listed file SHA-256 (excluding self)", () => {
+  const crypto = require("crypto");
+  assert.ok(fileManifest.fileHashes && typeof fileManifest.fileHashes === "object");
+  for (const rel of fileManifest.files) {
+    if (rel === "config/file-manifest.json") continue;
+    const expected = fileManifest.fileHashes[rel];
+    assert.ok(/^[a-f0-9]{64}$/.test(expected || ""), `Missing or invalid sha256 for ${rel}`);
+    const actual = crypto.createHash("sha256").update(fs.readFileSync(path.join(ROOT, rel))).digest("hex");
+    assert.strictEqual(actual, expected, `SHA-256 mismatch for ${rel}`);
+  }
+});
+
+test("popup.html exposes high-contrast sliding pill switches, quick strip, segmented option mode, and live tab badges", () => {
+  const html = fs.readFileSync(path.join(ROOT, "src/popup.html"), "utf8");
+  assert.strictEqual(html.includes("gw-switch"), true);
+  assert.strictEqual(html.includes("quick-strip"), true);
+  assert.strictEqual(html.includes("seg-group"), true);
+  assert.strictEqual(html.includes("tabMainBadge"), true);
+  assert.strictEqual(html.includes("tabSysBadge"), true);
 });
 
 console.log("\n=== 4. Measured Hot-Path Performance Benchmarks ===");

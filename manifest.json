@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "GeminiWatcher - Smart @/Mount, Inline Options & Anti-Stuck",
-  "version": "3.0.1",
-  "description": "Gemini Web & App 极速轻量增强：事件驱动零空转、单会话稀疏存储、主会话原生选项块（零额外标签页，配 SKILL.md 兼容官方 Gemini App）、@插件与/技能混合前置挂载、全流式 API 监听防误重发、GitHub 并发抗抖动自更新。",
+  "version": "3.0.2",
+  "description": "Gemini Web & App 极速轻量增强：事件驱动零空转、高对比滑动开关与智能 Tab、单会话稀疏存储、主会话原生选项块（配 SKILL.md 兼容官方 Gemini App）、@插件与/技能混合前置挂载、全流式 API 监听防误重发、SHA-256 增量防 503 自更新。",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
@@ -26,7 +26,7 @@
   },
   "action": {
     "default_popup": "src/popup.html",
-    "default_title": "GeminiWatcher v3.0.1 控制台",
+    "default_title": "GeminiWatcher v3.0.2 控制台",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",
